@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import random
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,33 @@ POLISH_ALPHABET = "aąbcćdeęfghijklłmnńoópqrsśtuvwxyzźż"
 
 def load_recipes(path: Path = RECIPES_PATH) -> list[Recipe]:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _normalize(text: str) -> str:
+    """Małe litery bez polskich znaków, żeby „losos” znajdowało „Łosoś”."""
+    text = unicodedata.normalize("NFKD", text.lower().replace("ł", "l"))
+    return "".join(char for char in text if not unicodedata.combining(char))
+
+
+def search_recipes(
+    recipes: list[Recipe],
+    query: str = "",
+    category: str | None = None,
+    max_time_min: int | None = None,
+) -> list[Recipe]:
+    """Przepisy, w których każde słowo zapytania jest w nazwie lub składnikach."""
+    words = _normalize(query).split()
+    found: list[Recipe] = []
+    for recipe in recipes:
+        if category and recipe["category"] != category:
+            continue
+        if max_time_min and (recipe["total_time_min"] or 0) > max_time_min:
+            continue
+        names = [recipe["name"], *(item["name"] for item in recipe["ingredients"])]
+        text = _normalize(" | ".join(names))
+        if all(word in text for word in words):
+            found.append(recipe)
+    return found
 
 
 def _scaled(value: float | None, factor: float) -> float | None:

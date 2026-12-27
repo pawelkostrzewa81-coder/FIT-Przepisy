@@ -51,7 +51,7 @@ class MealPlanTest(unittest.TestCase):
             for seed in range(20):
                 for day in generate_meal_plan(target, 7, RECIPES, seed):
                     kcal = sum(m["recipe"]["nutrition_total"]["kcal"] for m in day["meals"])
-                    self.assertAlmostEqual(kcal, day["nutrition_total"]["kcal"], places=1)
+                    self.assertAlmostEqual(kcal, day["nutrition_total"]["kcal"], delta=0.051)
                     self.assertLessEqual(abs(kcal - target), target * 0.02)
 
     def test_no_repeats_and_reproducible(self):

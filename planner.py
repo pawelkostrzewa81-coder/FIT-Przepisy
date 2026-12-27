@@ -12,7 +12,7 @@ import random
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 Recipe = dict[str, Any]
 DayPlan = dict[str, Any]
@@ -165,6 +165,14 @@ def _plan_day(
     return best[1], best[2]
 
 
+def _day_totals(meals: list[dict[str, Any]]) -> dict[str, float]:
+    totals: dict[str, float] = defaultdict(float)
+    for meal in meals:
+        for name, value in meal["recipe"]["nutrition_total"].items():
+            totals[name] += value or 0
+    return {name: round(value, 1) for name, value in totals.items()}
+
+
 def generate_meal_plan(
     target_daily_kcal: float,
     days_count: int,
@@ -188,17 +196,81 @@ def generate_meal_plan(
     plan: list[DayPlan] = []
     for day in range(1, days_count + 1):
         meals, used = _plan_day(target_daily_kcal, recipes, used, rng)
-        totals: dict[str, float] = defaultdict(float)
-        for meal in meals:
-            for name, value in meal["recipe"]["nutrition_total"].items():
-                totals[name] += value or 0
         plan.append({
             "day": day,
             "target_kcal": target_daily_kcal,
-            "nutrition_total": {name: round(value, 1) for name, value in totals.items()},
+            "nutrition_total": _day_totals(meals),
             "meals": meals,
         })
     return plan
+
+
+def get_alternative_meals(
+    current_recipe: Recipe,
+    max_allowed_kcal: float,
+    tolerance: float = 150,
+    recipes: list[Recipe] | None = None,
+    exclude_names: Iterable[str] = (),
+) -> list[Recipe]:
+    """Dania, którymi można zastąpić `current_recipe`.
+
+    Zwraca przepisy z tej samej kategorii, przeliczone na tyle samo porcji co
+    `current_recipe`. Ich kalorie mieszczą się w przedziale od
+    `max_allowed_kcal - tolerance` do `max_allowed_kcal`: limit jest twardy,
+    a tolerancja odsiewa dania wyraźnie za małe. Najbliższe limitowi są pierwsze.
+    """
+    recipes = load_recipes() if recipes is None else recipes
+    portions = current_recipe["servings"]
+    # Porównujemy nazwy, bo kilka potraw występuje w bazie dwukrotnie.
+    seen = {current_recipe["name"], *exclude_names}
+    matching: list[Recipe] = []
+    for recipe in recipes:
+        if recipe["category"] != current_recipe["category"] or recipe["name"] in seen:
+            continue
+        kcal = _kcal(recipe)
+        if kcal and max_allowed_kcal - tolerance <= kcal * portions <= max_allowed_kcal:
+            seen.add(recipe["name"])
+            matching.append(recipe)
+    matching.sort(key=_kcal, reverse=True)
+    return [scale_recipe(recipe, portions) for recipe in matching]
+
+
+def meal_kcal_limit(day: DayPlan, slot: str) -> float:
+    """Ile kcal może mieć posiłek, żeby dzień nie przekroczył celu.
+
+    Jeśli dzień już lekko przekracza cel, limitem są kalorie obecnego dania,
+    więc podmiana nigdy nie powiększa nadwyżki.
+    """
+    current = next(m for m in day["meals"] if m["slot"] == slot)
+    current_kcal = current["recipe"]["nutrition_total"]["kcal"]
+    others = day["nutrition_total"]["kcal"] - current_kcal
+    return max(day["target_kcal"] - others, current_kcal)
+
+
+def replace_meal(
+    meal_plan: list[DayPlan], day_number: int, slot: str, new_recipe: Recipe
+) -> list[DayPlan]:
+    """Nowy plan z podmienionym daniem i przeliczoną sumą dnia.
+
+    `new_recipe` musi być przeliczony na porcje (`scale_recipe`). Pozostałe dni
+    i przekazany plan się nie zmieniają.
+    """
+    if not any(
+        day["day"] == day_number and any(m["slot"] == slot for m in day["meals"])
+        for day in meal_plan
+    ):
+        raise ValueError(f"W planie nie ma posiłku „{slot}” w dniu {day_number}.")
+
+    result: list[DayPlan] = []
+    for day in meal_plan:
+        if day["day"] == day_number:
+            meals = [
+                {**meal, "recipe": new_recipe} if meal["slot"] == slot else meal
+                for meal in day["meals"]
+            ]
+            day = {**day, "meals": meals, "nutrition_total": _day_totals(meals)}
+        result.append(day)
+    return result
 
 
 def _merge_ingredient(name: str, items: list[dict[str, Any]]) -> ShoppingItem:

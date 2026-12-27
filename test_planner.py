@@ -6,7 +6,10 @@ import unittest
 from planner import (
     generate_meal_plan,
     generate_shopping_list,
+    get_alternative_meals,
     load_recipes,
+    meal_kcal_limit,
+    replace_meal,
     scale_recipe,
 )
 
@@ -70,6 +73,63 @@ class MealPlanTest(unittest.TestCase):
         for args in ((0, 7), (2000, 0)):
             with self.assertRaises(ValueError):
                 generate_meal_plan(*args, RECIPES)
+
+
+class SwapMealTest(unittest.TestCase):
+    def test_alternatives_respect_limit_category_and_portions(self):
+        base = next(r for r in RECIPES if r["category"] == "Obiady")
+        current = scale_recipe(base, 1.5)
+        options = get_alternative_meals(current, 1200, recipes=RECIPES)
+        self.assertTrue(options)
+        for option in options:
+            self.assertEqual(option["category"], "Obiady")
+            self.assertEqual(option["servings"], 1.5)
+            self.assertNotEqual(option["name"], current["name"])
+            self.assertTrue(1050 <= option["nutrition_total"]["kcal"] <= 1200)
+        names = [o["name"] for o in options]
+        self.assertEqual(len(names), len(set(names)))
+        excluded = get_alternative_meals(current, 1200, recipes=RECIPES, exclude_names=names[:1])
+        self.assertEqual([o["name"] for o in excluded], names[1:])
+        self.assertEqual(get_alternative_meals(current, 100, recipes=RECIPES), [])
+
+    def test_replace_updates_only_that_day_and_shopping_list(self):
+        plan = generate_meal_plan(2000, 3, RECIPES, seed=5)
+        before = copy.deepcopy(plan)
+        day = plan[1]
+        old = day["meals"][1]["recipe"]
+        new = get_alternative_meals(old, meal_kcal_limit(day, "Obiad"), recipes=RECIPES)[0]
+        changed = replace_meal(plan, 2, "Obiad", new)
+
+        self.assertEqual(plan, before)
+        self.assertEqual((changed[0], changed[2]), (plan[0], plan[2]))
+        self.assertEqual(changed[1]["meals"][1]["recipe"]["name"], new["name"])
+        self.assertAlmostEqual(
+            changed[1]["nutrition_total"]["kcal"],
+            day["nutrition_total"]["kcal"]
+            - old["nutrition_total"]["kcal"] + new["nutrition_total"]["kcal"],
+            delta=0.11,
+        )
+
+        def grams(p):
+            return sum(i["grams"] or 0 for i in generate_shopping_list(p))
+
+        def recipe_grams(r):
+            return sum(i["grams"] or 0 for i in r["ingredients"] if i["name"] != "Woda")
+
+        self.assertAlmostEqual(
+            grams(changed) - grams(plan), recipe_grams(new) - recipe_grams(old), delta=5
+        )
+        with self.assertRaises(ValueError):
+            replace_meal(plan, 9, "Obiad", new)
+
+    def test_swap_never_exceeds_target_or_current_total(self):
+        for target in (1500, 2000, 3500):
+            for day in generate_meal_plan(target, 14, RECIPES, seed=2):
+                total = day["nutrition_total"]["kcal"]
+                for meal in day["meals"]:
+                    limit = meal_kcal_limit(day, meal["slot"])
+                    kcal = meal["recipe"]["nutrition_total"]["kcal"]
+                    self.assertLessEqual(total - kcal + limit, max(target, total) + 0.11)
 
 
 class ShoppingListTest(unittest.TestCase):

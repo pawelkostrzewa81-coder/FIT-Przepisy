@@ -1,2 +1,5 @@
 pymupdf>=2.3
 streamlit>=1.69
+pandas
+streamlit-lottie
+requests

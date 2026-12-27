@@ -1,0 +1,122 @@
+"""Wygląd aplikacji: arkusz CSS i fragmenty HTML (badge'e, nagłówek)."""
+
+from __future__ import annotations
+
+from html import escape
+
+from shopping import format_number
+
+# Kontenery Streamlit z `key="card_…"` dostają klasę `st-key-card_…`.
+CSS = """
+<style>
+h1, h2, h3, h4 { letter-spacing: -0.02em; }
+[data-testid="stMainBlockContainer"] { padding-top: 3rem; }
+
+.stMarkdown .fit-title {
+    margin: 0;
+    font-size: 2.8rem;
+    font-weight: 800;
+    line-height: 1.15;
+    letter-spacing: -0.03em;
+    color: #14532d;
+}
+.stMarkdown h2.fit-title { font-size: 1.8rem; }
+.stMarkdown .fit-lead { margin: 0.4rem 0 1rem; font-size: 1.05rem; color: #4b5a50; }
+
+/* Karty */
+[class*="st-key-card_"], [class*="st-key-panel_"] {
+    background: #ffffff;
+    border: 1px solid #e3e9e0;
+    border-radius: 18px;
+    padding: 1.1rem 1.25rem;
+    box-shadow: 0 2px 10px rgba(20, 83, 45, 0.06);
+}
+[class*="st-key-card_"] {
+    transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+[class*="st-key-card_"]:hover {
+    transform: translateY(-3px);
+    border-color: #a7d3b4;
+    box-shadow: 0 12px 28px rgba(20, 83, 45, 0.13);
+}
+[class*="st-key-card_"] img { border-radius: 14px; transition: transform 0.25s ease; }
+[class*="st-key-card_"]:hover img { transform: scale(1.03); }
+
+.stMarkdown .fit-name { margin: 0; font-size: 1.12rem; font-weight: 700; line-height: 1.3; }
+.stMarkdown .fit-slot {
+    margin: 0 0 0.2rem;
+    font-size: 0.85rem;
+    font-weight: 700;
+    color: #15803d;
+}
+.stMarkdown .fit-meta { margin: 0.35rem 0 0; font-size: 0.9rem; color: #56645a; }
+
+/* Wartości odżywcze */
+.fit-badges { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.6rem 0 0.8rem; }
+.fit-badge {
+    padding: 0.22rem 0.7rem;
+    border-radius: 999px;
+    font-size: 0.85rem;
+    font-weight: 500;
+    white-space: nowrap;
+}
+.fit-badge b { font-weight: 700; }
+.fit-badges.large .fit-badge { padding: 0.4rem 1rem; font-size: 1.05rem; }
+.fit-kcal { background: #ffe8d6; color: #9a3412; }
+.fit-protein { background: #dbeafe; color: #1e40af; }
+.fit-fat { background: #fdf3bf; color: #7a4b06; }
+.fit-carbs { background: #dcfce7; color: #166534; }
+
+/* Przyciski */
+[data-testid="stButton"] button, [data-testid="stDownloadButton"] button {
+    border-radius: 999px;
+    font-weight: 600;
+    transition: transform 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+[data-testid="stButton"] button:hover, [data-testid="stDownloadButton"] button:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 5px 14px rgba(21, 128, 61, 0.2);
+}
+[class*="st-key-swap_"] button { background: #eef7f0; border-color: #b9dcc4; color: #166534; }
+[class*="st-key-swap_"] button:hover {
+    background: #15803d;
+    border-color: #15803d;
+    color: #ffffff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    [class*="st-key-card_"], [class*="st-key-card_"] img, button { transition: none !important; }
+    [class*="st-key-card_"]:hover, [class*="st-key-card_"]:hover img, button:hover {
+        transform: none !important;
+    }
+}
+</style>
+"""
+
+NUTRITION_BADGES = [
+    ("Kalorie", "kcal", "kcal", "fit-kcal"),
+    ("Białko", "protein_g", "g", "fit-protein"),
+    ("Tłuszcze", "fat_g", "g", "fit-fat"),
+    ("Węglowodany", "carbs_g", "g", "fit-carbs"),
+]
+
+
+def title_html(title: str, lead: str, level: int = 1) -> str:
+    return f'<h{level} class="fit-title">{escape(title)}</h{level}><p class="fit-lead">{escape(lead)}</p>'
+
+
+def nutrition_html(nutrition: dict[str, float | None], large: bool = False) -> str:
+    badges = []
+    for label, key, unit, css_class in NUTRITION_BADGES:
+        value = nutrition.get(key)
+        text = "–" if value is None else f"{format_number(value, 0)} {unit}"
+        badges.append(f'<span class="fit-badge {css_class}">{label} <b>{text}</b></span>')
+    size = " large" if large else ""
+    return f'<div class="fit-badges{size}">{"".join(badges)}</div>'
+
+
+def dish_html(name: str, meta: list[str], slot: str | None = None) -> str:
+    """Nagłówek karty: opcjonalna pora posiłku, nazwa i wiersze informacji."""
+    slot_html = f'<p class="fit-slot">{escape(slot)}</p>' if slot else ""
+    lines = "<br>".join(escape(line) for line in meta)
+    return f'{slot_html}<p class="fit-name">{escape(name)}</p><p class="fit-meta">{lines}</p>'

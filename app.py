@@ -9,7 +9,9 @@ import math
 from pathlib import Path
 from typing import Any
 
+import requests
 import streamlit as st
+from streamlit_lottie import st_lottie
 
 from planner import (
     generate_meal_plan,
@@ -29,14 +31,18 @@ from shopping import (
     to_csv,
     to_txt,
 )
+from styles import CSS, dish_html, nutrition_html, title_html
 
 BASE_DIR = Path(__file__).parent
 CARDS_PER_PAGE = 12
-CARDS_PER_ROW = 3
+CARDS_PER_ROW = 2
 ALL_CATEGORIES = "Wszystkie"
 TIME_LIMITS: dict[str, int | None] = {
     "Dowolny": None, "Do 15 min": 15, "Do 30 min": 30, "Do 60 min": 60,
 }
+LOTTIE_HOME = "https://assets5.lottiefiles.com/packages/lf20_5e4mlcwz.json"
+LOTTIE_SHOPPING = "https://assets5.lottiefiles.com/packages/lf20_tll0j4bb.json"
+LOTTIE_TIMEOUT_S = 3
 
 Recipe = dict[str, Any]
 
@@ -59,17 +65,41 @@ def show_image(recipe: Recipe) -> None:
         st.caption("Brak zdjęcia")
 
 
-def show_nutrition(nutrition: dict[str, float | None]) -> None:
-    labels = [
-        ("Kalorie", "kcal", "kcal"),
-        ("Białko", "protein_g", "g"),
-        ("Tłuszcze", "fat_g", "g"),
-        ("Węglowodany", "carbs_g", "g"),
-    ]
-    for column, (label, key, unit) in zip(st.columns(4), labels):
-        value = nutrition.get(key)
-        text = "–" if value is None else f"{format_number(value, 0)} {unit}"
-        column.metric(label, text)
+def show_nutrition(nutrition: dict[str, float | None], large: bool = False) -> None:
+    st.markdown(nutrition_html(nutrition, large), unsafe_allow_html=True)
+
+
+def portions_label(portions: float) -> str:
+    return f"Porcje: {format_number(portions)}"
+
+
+def time_label(recipe: Recipe) -> str:
+    return f"⏱ {recipe['prep_time_min']} min (całkowity czas {recipe['total_time_min']} min)"
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_lottie(url: str) -> dict[str, Any] | None:
+    """Animacja z LottieFiles albo None. Porażka też trafia do pamięci
+    podręcznej, żeby brak sieci nie spowalniał każdego kliknięcia."""
+    try:
+        response = requests.get(url, timeout=LOTTIE_TIMEOUT_S)
+        response.raise_for_status()
+        data = response.json()
+    except (requests.RequestException, ValueError):
+        return None
+    return data if isinstance(data, dict) and "layers" in data else None
+
+
+def show_with_animation(html: str, url: str, height: int, key: str) -> None:
+    """Tekst z animacją po prawej; bez animacji, gdy nie da się jej pobrać."""
+    animation = fetch_lottie(url)
+    if animation is None:
+        st.markdown(html, unsafe_allow_html=True)
+        return
+    text, picture = st.columns([3, 1], vertical_alignment="center")
+    text.markdown(html, unsafe_allow_html=True)
+    with picture:
+        st_lottie(animation, height=height, key=key)
 
 
 # --- Szczegóły przepisu ------------------------------------------------------
@@ -82,11 +112,7 @@ def recipe_dialog(recipe: Recipe, portions: float) -> None:
     with photo:
         show_image(recipe)
     with details:
-        st.write(
-            f"**Przygotowanie:** {recipe['prep_time_min']} min  \n"
-            f"**Całkowity czas:** {recipe['total_time_min']} min  \n"
-            f"**Kategoria:** {recipe['category']}"
-        )
+        st.write(f"{time_label(recipe)}  \n🍽 Kategoria: {recipe['category']}")
         portions = st.slider(
             "Liczba porcji", 0.25, max(10.0, portions), portions, 0.25,
             key=f"portions_{recipe['id']}",
@@ -94,7 +120,7 @@ def recipe_dialog(recipe: Recipe, portions: float) -> None:
 
     scaled = scale_recipe(recipe, portions)
     st.markdown(f"**Wartości odżywcze razem (porcje: {format_number(portions)})**")
-    show_nutrition(scaled["nutrition_total"])
+    show_nutrition(scaled["nutrition_total"], large=True)
     st.caption(
         f"Jedna porcja: {format_number(recipe['nutrition_per_serving']['kcal'], 0)} kcal"
     )
@@ -122,19 +148,16 @@ def reset_page() -> None:
 
 
 def recipe_card(recipe: Recipe) -> None:
-    with st.container(border=True, height="stretch"):
-        show_image(recipe)
-        st.markdown(f"**{recipe['name']}**")
-        nutrition = recipe["nutrition_per_serving"]
-        st.caption(
-            f"{format_number(nutrition['kcal'], 0)} kcal · "
-            f"B {format_number(nutrition['protein_g'], 0)} g · "
-            f"T {format_number(nutrition['fat_g'], 0)} g · "
-            f"W {format_number(nutrition['carbs_g'], 0)} g · "
-            f"{recipe['total_time_min']} min"
-        )
-        if st.button("Zobacz przepis", key=f"open_{recipe['id']}", width="stretch"):
-            recipe_dialog(recipe, float(recipe["servings"]))
+    with st.container(key=f"card_{recipe['id']}", height="stretch"):
+        photo, details = st.columns([2, 3], vertical_alignment="center")
+        with photo:
+            show_image(recipe)
+        with details:
+            meta = [time_label(recipe), f"🍽 {portions_label(recipe['servings'])}"]
+            st.markdown(dish_html(recipe["name"], meta), unsafe_allow_html=True)
+            show_nutrition(recipe["nutrition_per_serving"])
+            if st.button("Zobacz przepis", key=f"open_{recipe['id']}"):
+                recipe_dialog(recipe, float(recipe["servings"]))
 
 
 def recipes_tab(recipes: list[Recipe]) -> None:
@@ -210,28 +233,33 @@ def swap_dialog(day: dict[str, Any], slot: str, recipes: list[Recipe]) -> None:
             st.rerun()
 
 
+def meal_card(day: dict[str, Any], meal: dict[str, Any], recipes: list[Recipe]) -> None:
+    recipe, slot = meal["recipe"], meal["slot"]
+    with st.container(key=f"card_day{day['day']}_{slot}"):
+        photo, details, actions = st.columns([2, 6, 3], vertical_alignment="center")
+        with photo:
+            show_image(recipe)
+        with details:
+            meta = [time_label(recipe), f"🍽 {portions_label(recipe['servings'])}"]
+            st.markdown(dish_html(recipe["name"], meta, slot), unsafe_allow_html=True)
+            show_nutrition(recipe["nutrition_total"])
+        with actions:
+            if st.button("Zobacz przepis", key=f"plan_{day['day']}_{slot}", width="stretch"):
+                original = next(r for r in recipes if r["id"] == recipe["id"])
+                recipe_dialog(original, float(recipe["servings"]))
+            if st.button("🔄 Podmień potrawę", key=f"swap_{day['day']}_{slot}", width="stretch"):
+                swap_dialog(day, slot, recipes)
+
+
 def show_day(day: dict[str, Any], recipes: list[Recipe]) -> None:
-    with st.container(border=True):
-        difference = day["nutrition_total"]["kcal"] - day["target_kcal"]
-        sign = "+" if difference > 0 else ""
-        st.subheader(f"Dzień {day['day']}")
-        show_nutrition(day["nutrition_total"])
-        st.caption(f"Różnica względem celu: {sign}{format_number(difference, 0)} kcal")
-        for column, meal in zip(st.columns(len(day["meals"])), day["meals"]):
-            recipe = meal["recipe"]
-            with column:
-                st.markdown(f"**{meal['slot']}**")
-                show_image(recipe)
-                st.write(recipe["name"])
-                st.caption(
-                    f"Porcja: {format_number(recipe['servings'])} · "
-                    f"{format_number(recipe['nutrition_total']['kcal'], 0)} kcal"
-                )
-                if st.button("Zobacz przepis", key=f"plan_{day['day']}_{meal['slot']}"):
-                    original = next(r for r in recipes if r["id"] == recipe["id"])
-                    recipe_dialog(original, float(recipe["servings"]))
-                if st.button("🔄 Podmień potrawę", key=f"swap_{day['day']}_{meal['slot']}"):
-                    swap_dialog(day, meal["slot"], recipes)
+    difference = day["nutrition_total"]["kcal"] - day["target_kcal"]
+    sign = "+" if difference > 0 else ""
+    st.space("small")
+    st.subheader(f"Dzień {day['day']}")
+    show_nutrition(day["nutrition_total"], large=True)
+    st.caption(f"Różnica względem celu: {sign}{format_number(difference, 0)} kcal")
+    for meal in day["meals"]:
+        meal_card(day, meal, recipes)
 
 
 def planner_tab(recipes: list[Recipe]) -> None:
@@ -259,7 +287,7 @@ def planner_tab(recipes: list[Recipe]) -> None:
         for key in plan[0]["nutrition_total"]
     }
     st.markdown("#### Średnio dziennie")
-    show_nutrition(average)
+    show_nutrition(average, large=True)
     for day in plan:
         show_day(day, recipes)
 
@@ -275,10 +303,12 @@ def shopping_tab() -> None:
 
     items = generate_shopping_list(plan)
     title = f"Lista zakupów na {days_label(len(plan))} ({plan[0]['target_kcal']} kcal dziennie)"
-    st.subheader(title)
-    st.caption(
+    lead = (
         f"Liczba produktów: {len(items)}. Sztuki i opakowania są zaokrąglone w górę, "
         "w nawiasie jest faktyczne zużycie."
+    )
+    show_with_animation(
+        title_html(title, lead, level=2), LOTTIE_SHOPPING, height=150, key="lottie_shopping"
     )
     txt_box, csv_box, _ = st.columns([1, 1, 2])
     txt_box.download_button(
@@ -291,10 +321,10 @@ def shopping_tab() -> None:
     number = st.session_state.plan_number
     columns = st.columns(2)
     heights = [0, 0]  # kolejny dział trafia do krótszej kolumny
-    for category, group in group_by_category(items).items():
+    for position, (category, group) in enumerate(group_by_category(items).items()):
         index = heights.index(min(heights))
         heights[index] += len(group) + 2
-        with columns[index].container(border=True):
+        with columns[index].container(key=f"panel_{position}"):
             st.markdown(f"**{category}**")
             for item in group:
                 # Ilość w kluczu: po podmianie dania odznacza się tylko to,
@@ -305,7 +335,11 @@ def shopping_tab() -> None:
 
 def main() -> None:
     st.set_page_config(page_title="FIT Przepisy", page_icon="🥗", layout="wide")
-    st.title("FIT Przepisy")
+    st.markdown(CSS, unsafe_allow_html=True)
+    show_with_animation(
+        title_html("FIT Przepisy", "Przepisy, jadłospis pod Twój cel kalorii i gotowa lista zakupów."),
+        LOTTIE_HOME, height=170, key="lottie_home",
+    )
 
     path = BASE_DIR / "recipes.json"
     if not path.is_file():

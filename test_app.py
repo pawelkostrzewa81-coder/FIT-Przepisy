@@ -3,11 +3,14 @@
 import csv
 import io
 import unittest
+from unittest import mock
 
+import requests
 from streamlit.testing.v1 import AppTest
 
 from planner import generate_meal_plan, generate_shopping_list, load_recipes, search_recipes
 from shopping import OTHER, product_category, purchase_quantity, to_csv, to_txt
+from styles import dish_html, nutrition_html
 
 RECIPES = load_recipes()
 
@@ -45,8 +48,20 @@ class ShoppingTest(unittest.TestCase):
         self.assertEqual(to_txt(items).count("[ ]"), len(items))
 
 
+class StylesTest(unittest.TestCase):
+    def test_badges_and_escaping(self):
+        html = nutrition_html({"kcal": 602.0, "protein_g": None, "fat_g": 16, "carbs_g": 67})
+        self.assertIn("<b>602 kcal</b>", html)
+        self.assertIn("<b>–</b>", html)
+        self.assertIn("&lt;b&gt;", dish_html("<b>", []))
+
+
 class AppSmokeTest(unittest.TestCase):
     def setUp(self):
+        # Testy nie zależą od sieci; brak animacji nie może zepsuć aplikacji.
+        patcher = mock.patch("requests.get", side_effect=requests.ConnectionError)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.app = AppTest.from_file("app.py", default_timeout=30).run()
 
     def button(self, label):

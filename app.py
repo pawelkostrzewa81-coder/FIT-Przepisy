@@ -14,7 +14,10 @@ import streamlit as st
 from planner import (
     generate_meal_plan,
     generate_shopping_list,
+    get_alternative_meals,
     load_recipes,
+    meal_kcal_limit,
+    replace_meal,
     scale_recipe,
     search_recipes,
 )
@@ -168,7 +171,46 @@ def recipes_tab(recipes: list[Recipe]) -> None:
 # --- Zakładka 2: planer ------------------------------------------------------
 
 
-def show_day(day: dict[str, Any], by_id: dict[str, Recipe]) -> None:
+@st.dialog("Podmień potrawę", width="large")
+def swap_dialog(day: dict[str, Any], slot: str, recipes: list[Recipe]) -> None:
+    plan = st.session_state.plan
+    current = next(m["recipe"] for m in day["meals"] if m["slot"] == slot)
+    current_kcal = current["nutrition_total"]["kcal"]
+    limit = meal_kcal_limit(day, slot)
+    planned = {m["recipe"]["name"] for d in plan for m in d["meals"]}
+    options = get_alternative_meals(current, limit, recipes=recipes, exclude_names=planned)
+
+    st.write(f"**Dzień {day['day']}, {slot.lower()}:** {current['name']}")
+    st.caption(
+        f"Obecnie {format_number(current_kcal, 0)} kcal, limit dla tego posiłku: "
+        f"{format_number(limit, 0)} kcal (porcja: {format_number(current['servings'])})."
+    )
+    if not options:
+        st.info("Brak innych dań w tym limicie kalorii. Spróbuj podmienić inny posiłek tego dnia.")
+        return
+
+    chosen = st.selectbox(
+        f"Propozycje ({len(options)}) – wpisz fragment nazwy, aby wyszukać",
+        options,
+        format_func=lambda r: f"{r['name']} – {format_number(r['nutrition_total']['kcal'], 0)} kcal",
+    )
+    photo, details = st.columns([2, 3])
+    with photo:
+        show_image(chosen)
+    with details:
+        show_nutrition(chosen["nutrition_total"])
+        new_total = day["nutrition_total"]["kcal"] - current_kcal + chosen["nutrition_total"]["kcal"]
+        st.write(
+            f"Suma dnia po zmianie: **{format_number(new_total, 0)} kcal** "
+            f"(cel: {day['target_kcal']} kcal)"
+        )
+        st.caption(f"Całkowity czas przygotowania: {chosen['total_time_min']} min")
+        if st.button("Zatwierdź zmianę", type="primary"):
+            st.session_state.plan = replace_meal(plan, day["day"], slot, chosen)
+            st.rerun()
+
+
+def show_day(day: dict[str, Any], recipes: list[Recipe]) -> None:
     with st.container(border=True):
         difference = day["nutrition_total"]["kcal"] - day["target_kcal"]
         sign = "+" if difference > 0 else ""
@@ -186,7 +228,10 @@ def show_day(day: dict[str, Any], by_id: dict[str, Recipe]) -> None:
                     f"{format_number(recipe['nutrition_total']['kcal'], 0)} kcal"
                 )
                 if st.button("Zobacz przepis", key=f"plan_{day['day']}_{meal['slot']}"):
-                    recipe_dialog(by_id[recipe["id"]], float(recipe["servings"]))
+                    original = next(r for r in recipes if r["id"] == recipe["id"])
+                    recipe_dialog(original, float(recipe["servings"]))
+                if st.button("🔄 Podmień potrawę", key=f"swap_{day['day']}_{meal['slot']}"):
+                    swap_dialog(day, meal["slot"], recipes)
 
 
 def planner_tab(recipes: list[Recipe]) -> None:
@@ -215,9 +260,8 @@ def planner_tab(recipes: list[Recipe]) -> None:
     }
     st.markdown("#### Średnio dziennie")
     show_nutrition(average)
-    by_id = {recipe["id"]: recipe for recipe in recipes}
     for day in plan:
-        show_day(day, by_id)
+        show_day(day, recipes)
 
 
 # --- Zakładka 3: lista zakupów -----------------------------------------------
@@ -253,10 +297,10 @@ def shopping_tab() -> None:
         with columns[index].container(border=True):
             st.markdown(f"**{category}**")
             for item in group:
-                st.checkbox(
-                    f"{item['name']} – {purchase_quantity(item)}",
-                    key=f"buy_{number}_{item['name']}",
-                )
+                # Ilość w kluczu: po podmianie dania odznacza się tylko to,
+                # czego trzeba kupić inną ilość.
+                label = f"{item['name']} – {purchase_quantity(item)}"
+                st.checkbox(label, key=f"buy_{number}_{label}")
 
 
 def main() -> None:

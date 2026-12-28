@@ -13,13 +13,17 @@ import requests
 import streamlit as st
 from streamlit_lottie import st_lottie
 
+from pdf_generator import generate_shopping_list_pdf
 from planner import (
     generate_meal_plan,
     generate_shopping_list,
     get_alternative_meals,
+    list_saved_plans,
+    load_plan,
     load_recipes,
     meal_kcal_limit,
     replace_meal,
+    save_plan,
     scale_recipe,
     search_recipes,
 )
@@ -43,6 +47,7 @@ TIME_LIMITS: dict[str, int | None] = {
 LOTTIE_HOME = "https://assets5.lottiefiles.com/packages/lf20_5e4mlcwz.json"
 LOTTIE_SHOPPING = "https://assets5.lottiefiles.com/packages/lf20_tll0j4bb.json"
 LOTTIE_TIMEOUT_S = 3
+FULL_IMAGE_WIDTH = 640  # rzeczywista szerokość zdjęć w images/
 
 Recipe = dict[str, Any]
 
@@ -57,10 +62,10 @@ def days_label(count: int) -> str:
     return "1 dzień" if count == 1 else f"{count} dni"
 
 
-def show_image(recipe: Recipe) -> None:
+def show_image(recipe: Recipe, width: int | str = "stretch") -> None:
     path = BASE_DIR / recipe["image"] if recipe["image"] else None
     if path and path.is_file():
-        st.image(str(path), width="stretch")
+        st.image(str(path), width=width)
     else:
         st.caption("Brak zdjęcia")
 
@@ -108,15 +113,13 @@ def show_with_animation(html: str, url: str, height: int, key: str) -> None:
 @st.dialog("Przepis", width="large")
 def recipe_dialog(recipe: Recipe, portions: float) -> None:
     st.subheader(recipe["name"])
-    photo, details = st.columns([2, 3])
-    with photo:
-        show_image(recipe)
-    with details:
-        st.write(f"{time_label(recipe)}  \n🍽 Kategoria: {recipe['category']}")
-        portions = st.slider(
-            "Liczba porcji", 0.25, max(10.0, portions), portions, 0.25,
-            key=f"portions_{recipe['id']}",
-        )
+    st.write(f"{time_label(recipe)}  \n🍽 Kategoria: {recipe['category']}")
+    with st.container(horizontal_alignment="center"):
+        show_image(recipe, width=FULL_IMAGE_WIDTH)
+    portions = st.slider(
+        "Liczba porcji", 0.25, max(10.0, portions), portions, 0.25,
+        key=f"portions_{recipe['id']}",
+    )
 
     scaled = scale_recipe(recipe, portions)
     st.markdown(f"**Wartości odżywcze razem (porcje: {format_number(portions)})**")
@@ -138,6 +141,8 @@ def recipe_dialog(recipe: Recipe, portions: float) -> None:
     with steps:
         st.markdown("#### Przygotowanie")
         st.markdown("\n".join(f"{n}. {step}" for n, step in enumerate(recipe["steps"], 1)))
+    if st.button("Zamknij", key="close_recipe", type="primary", width="stretch"):
+        st.rerun()
 
 
 # --- Zakładka 1: baza przepisów ----------------------------------------------
@@ -156,8 +161,8 @@ def recipe_card(recipe: Recipe) -> None:
             meta = [time_label(recipe), f"🍽 {portions_label(recipe['servings'])}"]
             st.markdown(dish_html(recipe["name"], meta), unsafe_allow_html=True)
             show_nutrition(recipe["nutrition_per_serving"])
-            if st.button("Zobacz przepis", key=f"open_{recipe['id']}"):
-                recipe_dialog(recipe, float(recipe["servings"]))
+        if st.button("🔍 Pełny przepis", key=f"open_{recipe['id']}", width="stretch"):
+            recipe_dialog(recipe, float(recipe["servings"]))
 
 
 def recipes_tab(recipes: list[Recipe]) -> None:
@@ -229,7 +234,15 @@ def swap_dialog(day: dict[str, Any], slot: str, recipes: list[Recipe]) -> None:
         )
         st.caption(f"Całkowity czas przygotowania: {chosen['total_time_min']} min")
         if st.button("Zatwierdź zmianę", type="primary"):
-            st.session_state.plan = replace_meal(plan, day["day"], slot, chosen)
+            changed = replace_meal(plan, day["day"], slot, chosen)
+            name = st.session_state.get("active_plan")
+            if name:
+                try:
+                    save_plan(name, changed, overwrite=True)
+                except (OSError, ValueError) as error:
+                    st.error(f"Nie udało się zapisać zmiany w planie „{name}”. {error}")
+                    return
+            st.session_state.plan = changed
             st.rerun()
 
 
@@ -244,7 +257,7 @@ def meal_card(day: dict[str, Any], meal: dict[str, Any], recipes: list[Recipe]) 
             st.markdown(dish_html(recipe["name"], meta, slot), unsafe_allow_html=True)
             show_nutrition(recipe["nutrition_total"])
         with actions:
-            if st.button("Zobacz przepis", key=f"plan_{day['day']}_{slot}", width="stretch"):
+            if st.button("🔍 Pełny przepis", key=f"plan_{day['day']}_{slot}", width="stretch"):
                 original = next(r for r in recipes if r["id"] == recipe["id"])
                 recipe_dialog(original, float(recipe["servings"]))
             if st.button("🔄 Podmień potrawę", key=f"swap_{day['day']}_{slot}", width="stretch"):
@@ -262,15 +275,69 @@ def show_day(day: dict[str, Any], recipes: list[Recipe]) -> None:
         meal_card(day, meal, recipes)
 
 
+def set_plan(plan: list[dict[str, Any]], name: str | None) -> None:
+    """Ustawia bieżący plan; `name` to nazwa zapisu albo None dla nowego."""
+    st.session_state.plan = plan
+    st.session_state.active_plan = name
+    # Nowy numer planu czyści odhaczone pozycje na liście zakupów.
+    st.session_state.plan_number = st.session_state.get("plan_number", 0) + 1
+
+
+def load_selected_plan(recipes: list[Recipe]) -> None:
+    """Callback: działa przed rysowaniem suwaków, więc może je ustawić."""
+    name = st.session_state.plan_to_load
+    try:
+        plan = load_plan(name, recipes)
+    except (OSError, ValueError) as error:
+        st.session_state.plan_error = str(error)
+        return
+    set_plan(plan, name)
+    st.session_state.target_kcal = plan[0]["target_kcal"]
+    st.session_state.days_count = len(plan)
+
+
+def load_plan_box(recipes: list[Recipe]) -> None:
+    try:
+        names = list_saved_plans()
+    except (OSError, ValueError) as error:
+        st.error(str(error))
+        return
+    if names:
+        select, button = st.columns([4, 1], vertical_alignment="bottom")
+        select.selectbox("Wczytaj zapisany plan", names, key="plan_to_load")
+        button.button("Wczytaj", on_click=load_selected_plan, args=(recipes,), width="stretch")
+    if error_text := st.session_state.pop("plan_error", None):
+        st.error(error_text)
+
+
+def save_plan_box() -> None:
+    active = st.session_state.get("active_plan")
+    if active:
+        st.success(f"Plan „{active}” jest zapisany. Każda podmiana dania zapisuje się od razu.")
+        return
+    with st.form("save_plan", border=False):
+        text, button = st.columns([4, 1], vertical_alignment="bottom")
+        name = text.text_input("Nazwa planu", placeholder="np. Tydzień 1", max_chars=60)
+        submitted = button.form_submit_button("Zapisz obecny plan", width="stretch")
+    if submitted:
+        try:
+            st.session_state.active_plan = save_plan(name, st.session_state.plan)
+        except (OSError, ValueError) as error:
+            st.error(str(error))
+            return
+        st.rerun()
+
+
 def planner_tab(recipes: list[Recipe]) -> None:
+    load_plan_box(recipes)
+    st.session_state.setdefault("target_kcal", 2000)
+    st.session_state.setdefault("days_count", 7)
     kcal_box, days_box = st.columns(2)
-    target = kcal_box.slider("Dzienny cel kaloryczny (kcal)", 1500, 3500, 2000, 50)
-    days = days_box.slider("Liczba dni", 1, 14, 7)
+    target = kcal_box.slider("Dzienny cel kaloryczny (kcal)", 1500, 3500, step=50, key="target_kcal")
+    days = days_box.slider("Liczba dni", 1, 14, key="days_count")
 
     if st.button("Generuj plan", type="primary"):
-        st.session_state.plan = generate_meal_plan(target, days, recipes)
-        # Nowy numer planu czyści odhaczone pozycje na liście zakupów.
-        st.session_state.plan_number = st.session_state.get("plan_number", 0) + 1
+        set_plan(generate_meal_plan(target, days, recipes), name=None)
 
     plan = st.session_state.get("plan")
     if not plan:
@@ -282,6 +349,7 @@ def planner_tab(recipes: list[Recipe]) -> None:
             "Wygeneruj go ponownie, aby użyć nowych ustawień."
         )
 
+    save_plan_box()
     average = {
         key: sum(day["nutrition_total"][key] for day in plan) / len(plan)
         for key in plan[0]["nutrition_total"]
@@ -293,6 +361,11 @@ def planner_tab(recipes: list[Recipe]) -> None:
 
 
 # --- Zakładka 3: lista zakupów -----------------------------------------------
+
+
+@st.cache_data(max_entries=20, show_spinner=False)
+def shopping_pdf(items: list[dict[str, Any]], title: str) -> bytes:
+    return generate_shopping_list_pdf(items, title)
 
 
 def shopping_tab() -> None:
@@ -310,7 +383,11 @@ def shopping_tab() -> None:
     show_with_animation(
         title_html(title, lead, level=2), LOTTIE_SHOPPING, height=150, key="lottie_shopping"
     )
-    txt_box, csv_box, _ = st.columns([1, 1, 2])
+    pdf_box, txt_box, csv_box = st.columns(3)
+    pdf_box.download_button(
+        "Pobierz .pdf", shopping_pdf(items, title), "lista_zakupow.pdf", "application/pdf",
+        type="primary", width="stretch",
+    )
     txt_box.download_button(
         "Pobierz .txt", to_txt(items, title), "lista_zakupow.txt", "text/plain", width="stretch"
     )

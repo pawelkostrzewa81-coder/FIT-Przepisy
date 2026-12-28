@@ -3,3 +3,4 @@ streamlit>=1.69
 pandas
 streamlit-lottie
 requests
+reportlab>=5.1

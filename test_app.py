@@ -2,13 +2,28 @@
 
 import csv
 import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
+import pymupdf
 import requests
 from streamlit.testing.v1 import AppTest
 
-from planner import generate_meal_plan, generate_shopping_list, load_recipes, search_recipes
+from pdf_generator import generate_shopping_list_pdf
+from planner import (
+    generate_meal_plan,
+    generate_shopping_list,
+    list_saved_plans,
+    load_plan,
+    load_recipes,
+    replace_meal,
+    save_plan,
+    scale_recipe,
+    search_recipes,
+)
 from shopping import OTHER, product_category, purchase_quantity, to_csv, to_txt
 from styles import dish_html, nutrition_html
 
@@ -48,6 +63,62 @@ class ShoppingTest(unittest.TestCase):
         self.assertEqual(to_txt(items).count("[ ]"), len(items))
 
 
+class PdfTest(unittest.TestCase):
+    def test_contains_every_item_with_polish_letters(self):
+        items = generate_shopping_list(generate_meal_plan(2000, 14, RECIPES, seed=1))
+        data = generate_shopping_list_pdf(items, "Lista zakupów <żółć & jaźń>")
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            text = "".join("".join(page.get_text() for page in doc).split())
+        for expected in ["Listazakupów<żółć&jaźń>", *(i["name"] for i in items)]:
+            self.assertIn("".join(expected.split()), text)
+
+    def test_empty_list(self):
+        self.assertTrue(generate_shopping_list_pdf([]).startswith(b"%PDF"))
+
+
+class TemporaryPlansTest(unittest.TestCase):
+    """Testy nie dotykają prawdziwego saved_plans.json."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "saved_plans.json"
+        patcher = mock.patch("planner.SAVED_PLANS_PATH", self.path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class SavedPlansTest(TemporaryPlansTest):
+    def test_round_trip_and_overwrite(self):
+        plan = generate_meal_plan(2350, 7, RECIPES, seed=4)
+        self.assertEqual(list_saved_plans(), [])
+        self.assertEqual(save_plan("  Tydzień  1 ", plan), "Tydzień 1")
+        self.assertEqual(load_plan("Tydzień 1", RECIPES), plan)
+        with self.assertRaises(ValueError):
+            save_plan("Tydzień 1", plan)
+
+        lunch = next(r for r in RECIPES if r["category"] == "Obiady")
+        changed = replace_meal(plan, 3, "Obiad", scale_recipe(lunch, 1.25))
+        save_plan("Drugi", plan)
+        save_plan("Tydzień 1", changed, overwrite=True)
+        self.assertEqual(load_plan("Tydzień 1", RECIPES), changed)
+        self.assertEqual(load_plan("Drugi", RECIPES), plan)
+
+    def test_errors_do_not_destroy_data(self):
+        plan = generate_meal_plan(2000, 1, RECIPES, seed=1)
+        with self.assertRaises(ValueError):
+            save_plan("   ", plan)
+        with self.assertRaises(ValueError):
+            load_plan("brak", RECIPES)
+        save_plan("A", plan)
+        with self.assertRaises(ValueError):
+            load_plan("A", [])
+        self.path.write_text("{uszkodzony", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            save_plan("B", plan)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "{uszkodzony")
+
+
 class StylesTest(unittest.TestCase):
     def test_badges_and_escaping(self):
         html = nutrition_html({"kcal": 602.0, "protein_g": None, "fat_g": 16, "carbs_g": 67})
@@ -56,8 +127,9 @@ class StylesTest(unittest.TestCase):
         self.assertIn("&lt;b&gt;", dish_html("<b>", []))
 
 
-class AppSmokeTest(unittest.TestCase):
+class AppSmokeTest(TemporaryPlansTest):
     def setUp(self):
+        super().setUp()
         # Testy nie zależą od sieci; brak animacji nie może zepsuć aplikacji.
         patcher = mock.patch("requests.get", side_effect=requests.ConnectionError)
         patcher.start()
@@ -73,6 +145,21 @@ class AppSmokeTest(unittest.TestCase):
         self.assertFalse(self.app.exception)
         self.assertEqual(sum(s.value.startswith("Dzień") for s in self.app.subheader), 7)
         self.assertGreater(len(self.app.checkbox), 20)
+
+    def test_save_and_load_plan(self):
+        self.app.slider(key="target_kcal").set_value(1800)
+        self.button("Generuj plan").click().run()
+        name = next(t for t in self.app.text_input if t.label == "Nazwa planu")
+        name.set_value("Mój tydzień")
+        self.button("Zapisz obecny plan").click().run()
+        self.assertFalse(self.app.exception)
+        self.assertEqual(list(json.loads(self.path.read_text(encoding="utf-8"))), ["Mój tydzień"])
+
+        fresh = AppTest.from_file("app.py", default_timeout=30).run()
+        next(b for b in fresh.button if b.label == "Wczytaj").click().run()
+        self.assertFalse(fresh.exception)
+        self.assertEqual(fresh.slider(key="target_kcal").value, 1800)
+        self.assertEqual(fresh.session_state["plan"], self.app.session_state["plan"])
 
     def test_search_resets_page(self):
         self.app.number_input(key="page").set_value(20).run()

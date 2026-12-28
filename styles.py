@@ -39,6 +39,12 @@ h1, h2, h3, h4 { letter-spacing: -0.02em; }
     border-color: #a7d3b4;
     box-shadow: 0 12px 28px rgba(20, 83, 45, 0.13);
 }
+/* Pełny ekran otwierał się wewnątrz karty i zasłaniał jej treść. */
+button[title="View fullscreen"],
+button[aria-label="Fullscreen"],
+[data-testid="stFullScreenFrame"] [data-testid="stElementToolbar"] { display: none !important; }
+
+[class*="st-key-card_"] [data-testid="stImageContainer"] { overflow: hidden; border-radius: 14px; }
 [class*="st-key-card_"] img { border-radius: 14px; transition: transform 0.25s ease; }
 [class*="st-key-card_"]:hover img { transform: scale(1.03); }
 

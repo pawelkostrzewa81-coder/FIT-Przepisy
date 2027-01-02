@@ -6,7 +6,7 @@ import json
 import tempfile
 import threading
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -306,6 +306,24 @@ class AppSmokeTest(TemporaryPlansTest):
         self.assertEqual(len(today()["meals"]), 3)
         self.assertEqual([drink["ml"] for drink in today()["drinks"]], [250, 200])
         self.assertTrue(any("jest w kalendarzu" in s.value for s in self.app.success))
+
+    def test_bought_items_are_shared_between_devices(self):
+        self.button("Generuj plan").click().run()
+        self.button("Dodaj do kalendarza").click().run()
+        box = next(c for c in self.app.checkbox if c.key.startswith("bought_2026-12-28_"))
+        box.check().run()
+        self.assertFalse(self.app.exception)
+
+        other = AppTest.from_file("app.py", default_timeout=30).run()
+        self.assertTrue(other.checkbox(key=box.key).value)
+        other.checkbox(key=box.key).uncheck().run()
+        self.assertFalse(self.app.run().checkbox(key=box.key).value)
+
+    def test_new_day_moves_diary_to_today(self):
+        self.assertEqual(self.app.session_state.diary_date, date(2027, 1, 2))
+        with mock.patch("diary.now", return_value=SATURDAY + timedelta(days=1)):
+            self.app.run()
+        self.assertEqual(self.app.session_state.diary_date, date(2027, 1, 3))
 
     def test_search_resets_page(self):
         self.app.number_input(key="page").set_value(20).run()

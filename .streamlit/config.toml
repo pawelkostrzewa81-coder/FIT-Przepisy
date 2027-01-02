@@ -5,3 +5,7 @@ primaryColor = "#15803d"
 backgroundColor = "#f6f8f4"
 secondaryBackgroundColor = "#ffffff"
 textColor = "#1f2a22"
+
+[server]
+# Udostępnia folder static (ikona aplikacji).
+enableStaticServing = true

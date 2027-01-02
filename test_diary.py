@@ -64,6 +64,15 @@ class DayTest(unittest.TestCase):
         self.assertEqual(d.to_plan_day(self.day, {})["meals"], [])
 
 
+class BoughtTest(unittest.TestCase):
+    def test_bought_amount(self):
+        day = d.set_bought(d.empty_day(), "Ryż", 200)
+        self.assertTrue(d.is_bought(day, "Ryż", 150))
+        self.assertFalse(d.is_bought(day, "Ryż", 300))
+        self.assertFalse(d.is_bought(None, "Ryż", 0))
+        self.assertFalse(d.is_bought(d.set_bought(day, "Ryż", None), "Ryż", 150))
+
+
 class FluidsTest(unittest.TestCase):
     def test_add_and_undo(self):
         one = d.add_drink(d.empty_day(), "Woda", 250, NOON)

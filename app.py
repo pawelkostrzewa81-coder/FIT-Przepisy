@@ -296,9 +296,15 @@ def load_selected_plan(recipes: list[Recipe]) -> None:
     st.session_state.days_count = len(plan)
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def saved_plan_names() -> list[str]:
+    """Pamięć podręczna, żeby nie pytać bazy przy każdym kliknięciu."""
+    return list_saved_plans()
+
+
 def load_plan_box(recipes: list[Recipe]) -> None:
     try:
-        names = list_saved_plans()
+        names = saved_plan_names()
     except (OSError, ValueError) as error:
         st.error(str(error))
         return
@@ -325,6 +331,7 @@ def save_plan_box() -> None:
         except (OSError, ValueError) as error:
             st.error(str(error))
             return
+        saved_plan_names.clear()
         st.rerun()
 
 

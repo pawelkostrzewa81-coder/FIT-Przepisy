@@ -4,12 +4,16 @@ import csv
 import io
 import json
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlparse
 
 import pymupdf
 import requests
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from pdf_generator import generate_shopping_list_pdf
@@ -25,6 +29,7 @@ from planner import (
     search_recipes,
 )
 from shopping import OTHER, product_category, purchase_quantity, to_csv, to_txt
+from storage import PlanExistsError, SupabaseStorage
 from styles import dish_html, nutrition_html
 
 RECIPES = load_recipes()
@@ -83,9 +88,14 @@ class TemporaryPlansTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "saved_plans.json"
-        patcher = mock.patch("planner.SAVED_PLANS_PATH", self.path)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (
+            mock.patch("planner.SAVED_PLANS_PATH", self.path),
+            # Testy nie mogą pisać do prawdziwej bazy, nawet gdy są Secrets.
+            mock.patch("storage.read_supabase_settings", return_value=None),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        st.cache_data.clear()
 
 
 class SavedPlansTest(TemporaryPlansTest):
@@ -117,6 +127,67 @@ class SavedPlansTest(TemporaryPlansTest):
         with self.assertRaises(ValueError):
             save_plan("B", plan)
         self.assertEqual(self.path.read_text(encoding="utf-8"), "{uszkodzony")
+
+
+class FakeSupabase(BaseHTTPRequestHandler):
+    """Minimalna imitacja REST API Supabase dla tabeli saved_plans."""
+
+    rows: dict = {}
+
+    def reply(self, code, body=None):
+        self.send_response(code)
+        self.end_headers()
+        if body is not None:
+            self.wfile.write(json.dumps(body).encode())
+
+    def do_GET(self):
+        if self.headers["apikey"] != "sb_secret_test":
+            return self.reply(401)
+        query = parse_qs(urlparse(self.path).query)
+        if "name" in query:
+            name = query["name"][0].removeprefix("eq.")
+            return self.reply(200, [{"days": self.rows[name]}] if name in self.rows else [])
+        return self.reply(200, [{"name": n} for n in reversed(self.rows)])
+
+    def do_POST(self):
+        row = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if row["name"] in self.rows and "merge-duplicates" not in self.headers["Prefer"]:
+            return self.reply(409, {"code": "23505"})
+        self.rows[row["name"]] = row["days"]
+        return self.reply(201)
+
+    def log_message(self, *_):
+        pass
+
+
+class SupabaseStorageTest(unittest.TestCase):
+    def setUp(self):
+        FakeSupabase.rows = {}
+        server = HTTPServer(("127.0.0.1", 0), FakeSupabase)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_port}"
+
+    def test_plan_round_trip(self):
+        settings = {"url": self.url + "/rest/v1/", "key": "sb_secret_test"}
+        plan = generate_meal_plan(2000, 3, RECIPES, seed=1)
+        other = generate_meal_plan(1800, 2, RECIPES, seed=2)
+        with mock.patch("storage.read_supabase_settings", return_value=settings):
+            self.assertEqual(list_saved_plans(), [])
+            save_plan("Żółty & tydzień, 1", plan)
+            self.assertEqual(load_plan("Żółty & tydzień, 1", RECIPES), plan)
+            with self.assertRaises(PlanExistsError):
+                save_plan("Żółty & tydzień, 1", other)
+            save_plan("Żółty & tydzień, 1", other, overwrite=True)
+            self.assertEqual(load_plan("Żółty & tydzień, 1", RECIPES), other)
+            self.assertEqual(list_saved_plans(), ["Żółty & tydzień, 1"])
+
+    def test_readable_errors(self):
+        with self.assertRaisesRegex(ValueError, "klucz"):
+            SupabaseStorage(self.url, "zly").names()
+        with self.assertRaisesRegex(ValueError, "połączenia"):
+            SupabaseStorage("http://127.0.0.1:1", "x").names()
 
 
 class StylesTest(unittest.TestCase):

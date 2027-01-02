@@ -134,7 +134,39 @@ button[aria-label="Fullscreen"],
         transform: none !important;
     }
 }
+/* Telefon: mniej nagłówka, od razu widać dziennik */
+@media (max-width: 640px) {
+    [class*="st-key-lottie_"][class*="_box"] { display: none; }
+    .stMainBlockContainer { padding-top: 3.5rem; }
+    .st-key-week_nav { flex-wrap: wrap; }
+    .st-key-week_nav > div:has([data-testid="stButtonGroup"]) { order: 3; flex: 1 1 100%; }
+}
 </style>
+"""
+
+# Ikona i nazwa po dodaniu do ekranu początkowego iPhone'a lub Docka na Macu.
+# W Streamlit Cloud aplikacja jest w ramce, a Safari czyta nagłówek strony
+# głównej, stąd window.top.
+APP_ICON_HTML = """
+<script>
+(() => {
+    let page = document;
+    try { page = window.top.document; } catch (error) { /* obca ramka */ }
+    const icon = new URL("app/static/icon.png", document.baseURI).href;
+    page.querySelectorAll('link[rel^="apple-touch-icon"]').forEach((link) => link.remove());
+    const add = (tag, attributes) => {
+        page.head.appendChild(Object.assign(page.createElement(tag), attributes));
+    };
+    add("link", { rel: "apple-touch-icon", href: icon });
+    for (const [name, content] of [
+        ["apple-mobile-web-app-title", "FIT Przepisy"],
+        ["apple-mobile-web-app-capable", "yes"],
+    ]) {
+        page.querySelector(`meta[name="${name}"]`)?.remove();
+        add("meta", { name, content });
+    }
+})();
+</script>
 """
 
 NUTRITION_BADGES = [

@@ -5,7 +5,8 @@ Dzień dziennika to słownik (klucz w zapisie: data ISO):
      "meals": [{"slot", "recipe_id", "name", "portions", "nutrition", "eaten_at"}],
      "extras": [{"name", "nutrition", "added_at"}],
      "drinks": [{"name", "ml", "added_at"}], "fluid_target_ml": 2500}
-Dwa ostatnie pola są opcjonalne. Dzień z samymi płynami ma puste `meals`.
+W poniedziałkowym dniu jest też "bought": kupione produkty tego tygodnia
+(nazwa -> gramy). Pola od "drinks" są opcjonalne. Dzień z samymi płynami ma puste `meals`.
 Nazwa i wartości odżywcze są zapisane przy posiłku, więc historia nie zmienia
 się po aktualizacji bazy przepisów. `eaten_at` to None albo czas zjedzenia.
 """
@@ -94,7 +95,7 @@ def empty_day() -> DiaryDay:
 
 def merge_plan(new_days: Diary, existing: Diary) -> Diary:
     """Nowe dni do zapisania: bez dni już rozpoczętych, z zachowaniem płynów."""
-    kept = ("drinks", "fluid_target_ml")
+    kept = ("drinks", "fluid_target_ml", "bought")
     return {
         iso: {**day, **{key: old[key] for key in kept if key in old}}
         for iso, day in new_days.items()
@@ -156,6 +157,23 @@ def remove_extra(day: DiaryDay, added_at: str, name: str) -> DiaryDay:
             del changed["extras"][index]
             break
     return changed
+
+
+# --- Zakupy ------------------------------------------------------------------
+
+
+def set_bought(day: DiaryDay, name: str, grams: float | None) -> DiaryDay:
+    """Zapamiętuje kupioną ilość produktu; None usuwa odhaczenie."""
+    bought = {key: value for key, value in day.get("bought", {}).items() if key != name}
+    if grams is not None:
+        bought[name] = grams
+    return {**day, "bought": bought}
+
+
+def is_bought(day: DiaryDay | None, name: str, grams: float) -> bool:
+    """Czy kupiono dość. Po podmianie dania na większą ilość trzeba dokupić."""
+    amount = (day or {}).get("bought", {}).get(name)
+    return amount is not None and amount >= grams - 0.5
 
 
 # --- Płyny -------------------------------------------------------------------

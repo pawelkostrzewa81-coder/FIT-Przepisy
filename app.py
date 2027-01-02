@@ -29,6 +29,7 @@ from diary import (
     fluid_target,
     fluid_total,
     history,
+    is_bought,
     is_complete,
     is_started,
     merge_plan,
@@ -39,6 +40,7 @@ from diary import (
     range_label,
     remove_extra,
     rest_of_week,
+    set_bought,
     set_eaten,
     set_fluid_target,
     streak,
@@ -71,7 +73,7 @@ from shopping import (
     to_txt,
 )
 from storage import diary_storage
-from styles import CSS, day_progress_html, dish_html, fluid_progress_html, nutrition_html, title_html
+from styles import APP_ICON_HTML, CSS, day_progress_html, dish_html, fluid_progress_html, nutrition_html, title_html
 
 BASE_DIR = Path(__file__).parent
 STREAK_DAYS = 120  # tak daleko wstecz liczymy serię dni
@@ -79,6 +81,7 @@ QUICK_DRINKS = (  # nazwa, ml, ikona
     ("Woda", 250, "💧"), ("Kawa", 200, "☕"), ("Herbata", 250, "🍵"), ("Butelka wody", 500, "🚰"),
 )
 OTHER_DRINKS = ("Woda", "Kawa", "Herbata", "Mleko lub kefir", "Sok", "Inny napój")
+SYNC_SECONDS = 20  # co tyle otwarta aplikacja sprawdza zmiany z innych urządzeń
 NO_REPEAT_DAYS = 14  # nowy plan unika dań z kalendarza w tym zakresie
 CARDS_PER_PAGE = 12
 CARDS_PER_ROW = 2
@@ -145,7 +148,7 @@ def show_with_animation(html: str, url: str, height: int, key: str) -> None:
         return
     text, picture = st.columns([3, 1], vertical_alignment="center")
     text.markdown(html, unsafe_allow_html=True)
-    with picture:
+    with picture, st.container(key=f"{key}_box"):
         st_lottie(animation, height=height, key=key)
 
 
@@ -210,6 +213,26 @@ def update_day(
     if day is None:
         raise ValueError("Tego dnia nie ma już w kalendarzu.")
     save_diary({when.isoformat(): change(day)})
+
+
+def sync_range(today: date) -> tuple[date, date]:
+    """Bieżący i następny tydzień, czyli to, co zmienia się na co dzień."""
+    return week_start(today), next_week(today)[1]
+
+
+@st.fragment(run_every=SYNC_SECONDS)
+def sync_devices(today: date, shown: Diary) -> None:
+    """Odświeża widok po zmianie na innym urządzeniu i po północy."""
+    if st.session_state.pop("just_drawn", False):
+        return  # pełne odświeżenie właśnie pokazało aktualne dane
+    if now().date() == today:
+        try:
+            if diary_storage().get(*sync_range(today)) == shown:
+                return
+        except (OSError, ValueError):
+            return  # chwilowy brak połączenia; następna próba za moment
+    load_diary.clear()
+    st.rerun()
 
 
 # --- Zakładka 1: baza przepisów ----------------------------------------------
@@ -569,7 +592,7 @@ def week_picker(diary: Diary, dates: list[date], today: date) -> None:
         return f"{name} ✅" if is_complete(entry) else f"{name} 🍽"
 
     st.session_state.diary_pick = st.session_state.diary_date.isoformat()
-    with st.container(horizontal=True, vertical_alignment="center"):
+    with st.container(key="week_nav", horizontal=True, vertical_alignment="center"):
         st.button("‹", key="week_back", help="Poprzedni tydzień", on_click=shift_week, args=(-7,))
         st.segmented_control(
             "Dzień", [d.isoformat() for d in dates], format_func=label, key="diary_pick",
@@ -822,7 +845,10 @@ def stats_box(selected_week: list[date], today: date) -> None:
 
 def diary_tab(recipes: list[Recipe]) -> None:
     today = now().date()
-    st.session_state.setdefault("diary_date", today)
+    previous = st.session_state.get("diary_today")
+    if st.session_state.get("diary_date") == previous:  # start albo nowa doba
+        st.session_state.diary_date = today
+    st.session_state.diary_today = today
     selected = st.session_state.diary_date
     monday = week_start(selected)
     week = dates_between(monday, monday + timedelta(days=6))
@@ -866,20 +892,31 @@ def shopping_pdf(items: list[dict[str, Any]], title: str) -> bytes:
     return generate_shopping_list_pdf(items, title)
 
 
-def shopping_sources(recipes: list[Recipe]) -> dict[str, list[dict[str, Any]]]:
-    """Dostępne listy: nazwa -> plan. Z kalendarza liczą się dni od dziś."""
+def shopping_sources(
+    recipes: list[Recipe],
+) -> dict[str, tuple[list[dict[str, Any]], date | None]]:
+    """Dostępne listy: nazwa -> (plan, poniedziałek tygodnia z kalendarza).
+
+    Z kalendarza liczą się dni od dziś. Przy jego poniedziałku zapisują się
+    odhaczone produkty; plan z planera nie ma daty, więc ich nie zapisuje.
+    """
     today = now().date()
     by_id = {recipe["id"]: recipe for recipe in recipes}
-    sources: dict[str, list[dict[str, Any]]] = {}
+    sources: dict[str, tuple[list[dict[str, Any]], date | None]] = {}
     for start, end in (rest_of_week(today), next_week(today)):
         days = [day for day in load_diary(start, end).values() if day["meals"]]
         if days:
-            sources[f"Kalendarz: {range_label(start, end)}"] = [
-                to_plan_day(day, by_id, number) for number, day in enumerate(days, 1)
-            ]
+            plan_days = [to_plan_day(day, by_id, number) for number, day in enumerate(days, 1)]
+            sources[f"Kalendarz: {range_label(start, end)}"] = (plan_days, week_start(start))
     if plan := st.session_state.get("plan"):
-        sources[f"Plan z planera: {days_label(len(plan))} ({plan[0]['target_kcal']} kcal)"] = plan
+        name = f"Plan z planera: {days_label(len(plan))} ({plan[0]['target_kcal']} kcal)"
+        sources[name] = (plan, None)
     return sources
+
+
+def save_bought(monday: date, key: str, name: str, grams: float) -> None:
+    amount = grams if st.session_state[key] else None
+    diary_action(monday, lambda day: set_bought(day, name, amount), create=True)
 
 
 def shopping_tab(recipes: list[Recipe]) -> None:
@@ -893,7 +930,9 @@ def shopping_tab(recipes: list[Recipe]) -> None:
         return
 
     source = st.radio("Zakupy na", list(sources), horizontal=True)
-    items = generate_shopping_list(sources[source])
+    plan, monday = sources[source]
+    week = load_diary(monday, monday).get(monday.isoformat()) if monday else None
+    items = generate_shopping_list(plan)
     title = f"Lista zakupów – {source.split(': ', 1)[1]}"
     lead = (
         f"Liczba produktów: {len(items)}. Sztuki i opakowania są zaokrąglone w górę, "
@@ -923,15 +962,26 @@ def shopping_tab(recipes: list[Recipe]) -> None:
         with columns[index].container(key=f"panel_{position}"):
             st.markdown(f"**{category}**")
             for item in group:
-                # Ilość w kluczu: po podmianie dania odznacza się tylko to,
-                # czego trzeba kupić inną ilość.
-                label = f"{item['name']} – {purchase_quantity(item)}"
-                st.checkbox(label, key=f"buy_{number}_{label}")
+                name, grams = item["name"], item["grams"] or 0
+                label = f"{name} – {purchase_quantity(item)}"
+                if monday is None:
+                    # Ilość w kluczu: po podmianie dania odznacza się tylko to,
+                    # czego trzeba kupić inną ilość.
+                    st.checkbox(label, key=f"buy_{number}_{label}")
+                    continue
+                key = f"bought_{monday}_{name}"
+                st.session_state[key] = is_bought(week, name, grams)
+                st.checkbox(
+                    label, key=key, on_change=save_bought, args=(monday, key, name, grams)
+                )
 
 
 def main() -> None:
-    st.set_page_config(page_title="FIT Przepisy", page_icon="🥗", layout="wide")
+    st.set_page_config(
+        page_title="FIT Przepisy", page_icon=str(BASE_DIR / "static" / "icon.png"), layout="wide"
+    )
     st.markdown(CSS, unsafe_allow_html=True)
+    st.html(APP_ICON_HTML, unsafe_allow_javascript=True)
     show_with_animation(
         title_html("FIT Przepisy", "Przepisy, jadłospis pod Twój cel kalorii i gotowa lista zakupów."),
         LOTTIE_HOME, height=170, key="lottie_home",
@@ -942,6 +992,12 @@ def main() -> None:
         st.error("Brak pliku recipes.json. Uruchom najpierw: python extract_recipes.py")
         st.stop()
     recipes = get_recipes(path.stat().st_mtime)
+
+    today = now().date()
+    try:
+        shown = load_diary(*sync_range(today))
+    except (OSError, ValueError):
+        shown = None  # zakładki same pokażą błąd połączenia
 
     diary, base, planner, shopping = st.tabs(
         ["Dziennik", "Baza Przepisów", "Planer Jadłospisu", "Lista Zakupów"]
@@ -954,6 +1010,9 @@ def main() -> None:
         planner_tab(recipes)
     with shopping:
         shopping_tab(recipes)
+    if shown is not None:
+        st.session_state.just_drawn = True
+        sync_devices(today, shown)
 
 
 if __name__ == "__main__":

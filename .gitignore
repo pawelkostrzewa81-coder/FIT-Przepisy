@@ -2,3 +2,6 @@ __pycache__/
 # Prywatne dane użytkownika
 saved_plans.json
 saved_plans.json.tmp
+
+# Klucze dostępu
+.streamlit/secrets.toml

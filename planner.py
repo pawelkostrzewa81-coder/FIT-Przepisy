@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 import random
-import threading
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable
+
+from storage import default_storage
 
 Recipe = dict[str, Any]
 DayPlan = dict[str, Any]
@@ -22,7 +22,6 @@ ShoppingItem = dict[str, Any]
 
 RECIPES_PATH = Path(__file__).parent / "recipes.json"
 SAVED_PLANS_PATH = Path(__file__).parent / "saved_plans.json"
-_SAVE_LOCK = threading.Lock()  # Streamlit obsługuje sesje w osobnych wątkach
 
 BREAKFAST_SUPPER = "Śniadania i kolacje"
 LUNCH = "Obiady"
@@ -277,25 +276,13 @@ def replace_meal(
     return result
 
 
-def _read_saved_plans() -> dict[str, Any]:
-    if not SAVED_PLANS_PATH.is_file():
-        return {}
-    try:
-        data = json.loads(SAVED_PLANS_PATH.read_text(encoding="utf-8"))
-    except ValueError as error:
-        raise ValueError(f"Plik {SAVED_PLANS_PATH.name} jest uszkodzony.") from error
-    if not isinstance(data, dict):
-        raise ValueError(f"Plik {SAVED_PLANS_PATH.name} ma nieprawidłowy format.")
-    return data
-
-
 def list_saved_plans() -> list[str]:
     """Nazwy zapisanych planów, od ostatnio dodanego."""
-    return list(reversed(_read_saved_plans()))
+    return default_storage(SAVED_PLANS_PATH).names()
 
 
 def save_plan(name: str, meal_plan: list[DayPlan], overwrite: bool = False) -> str:
-    """Zapisuje plan w saved_plans.json i zwraca jego oczyszczoną nazwę.
+    """Zapisuje plan (Supabase lub saved_plans.json) i zwraca jego oczyszczoną nazwę.
 
     Zapisujemy tylko identyfikatory przepisów i liczbę porcji. Istniejący plan
     jest nadpisywany wyłącznie przy `overwrite=True`.
@@ -318,28 +305,20 @@ def save_plan(name: str, meal_plan: list[DayPlan], overwrite: bool = False) -> s
         }
         for day in meal_plan
     ]
-    with _SAVE_LOCK:
-        plans = _read_saved_plans()
-        if name in plans and not overwrite:
-            raise ValueError(f"Plan „{name}” już istnieje. Podaj inną nazwę.")
-        plans[name] = days
-        # Zapis przez plik tymczasowy: przerwany nie uszkodzi istniejących planów.
-        temporary = SAVED_PLANS_PATH.with_name(SAVED_PLANS_PATH.name + ".tmp")
-        temporary.write_text(json.dumps(plans, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temporary, SAVED_PLANS_PATH)
+    default_storage(SAVED_PLANS_PATH).put(name, days, overwrite)
     return name
 
 
 def load_plan(name: str, recipes: list[Recipe] | None = None) -> list[DayPlan]:
     """Odtwarza zapisany plan na podstawie aktualnej bazy przepisów."""
     recipes = load_recipes() if recipes is None else recipes
-    plans = _read_saved_plans()
-    if name not in plans:
+    days = default_storage(SAVED_PLANS_PATH).get(name)
+    if days is None:
         raise ValueError(f"Nie ma zapisanego planu „{name}”.")
     by_id = {recipe["id"]: recipe for recipe in recipes}
     result: list[DayPlan] = []
     try:
-        for day in plans[name]:
+        for day in days:
             meals = [
                 {
                     "slot": meal["slot"],

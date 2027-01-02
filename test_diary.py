@@ -64,6 +64,44 @@ class DayTest(unittest.TestCase):
         self.assertEqual(d.to_plan_day(self.day, {})["meals"], [])
 
 
+class FluidsTest(unittest.TestCase):
+    def test_add_and_undo(self):
+        one = d.add_drink(d.empty_day(), "Woda", 250, NOON)
+        two = d.add_drink(one, "Kawa", 200, NOON)
+        self.assertEqual((d.fluid_total(None), d.fluid_total(two)), (0, 450))
+        self.assertEqual(d.undo_drink(two), one)
+        self.assertEqual(d.fluid_total(d.undo_drink(d.empty_day())), 0)
+        with self.assertRaises(ValueError):
+            d.add_drink(one, "Woda", 0, NOON)
+
+    def test_target_is_inherited_forward_only(self):
+        diary = {"2027-01-01": d.set_fluid_target(d.empty_day(), 3000)}
+        self.assertEqual(d.fluid_target(diary, date(2026, 12, 31)), 2500)
+        self.assertEqual(d.fluid_target(diary, SATURDAY), 3000)
+
+    def test_suggestion(self):
+        self.assertEqual(d.suggested_fluids_ml(80), (1900, 2200))
+
+    def test_average_skips_today_and_empty_days(self):
+        def day(ml):
+            return d.add_drink(d.empty_day(), "Woda", ml, NOON)
+
+        diary = {"2026-12-30": day(2000), "2027-01-01": day(3000), "2027-01-02": day(250)}
+        dates = d.dates_between(date(2026, 12, 29), SATURDAY)
+        self.assertEqual(d.average_fluids(diary, dates, SATURDAY), 2500)
+        self.assertIsNone(d.average_fluids({}, dates, SATURDAY))
+        self.assertIsNone(d.period_stats(diary, dates, SATURDAY)["average"])
+
+    def test_new_plan_keeps_drinks(self):
+        new = d.diary_from_plan(generate_meal_plan(2000, 2, RECIPES, seed=1), SATURDAY)
+        drunk = d.add_drink(d.empty_day(), "Woda", 250, NOON)
+        merged = d.merge_plan(new, {"2027-01-02": drunk})
+        self.assertEqual(merged["2027-01-02"]["drinks"], drunk["drinks"])
+        self.assertEqual(merged["2027-01-02"]["meals"], new["2027-01-02"]["meals"])
+        eaten = d.set_eaten(new["2027-01-02"], "Obiad", NOON)
+        self.assertEqual(list(d.merge_plan(new, {"2027-01-02": eaten})), ["2027-01-03"])
+
+
 class StatsTest(unittest.TestCase):
     def setUp(self):
         start = date(2026, 12, 30)

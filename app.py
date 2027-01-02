@@ -18,14 +18,20 @@ from streamlit_lottie import st_lottie
 from diary import (
     Diary,
     DiaryDay,
+    add_drink,
     add_extra,
+    average_fluids,
     date_label,
     dates_between,
     diary_from_plan,
     eaten_totals,
+    empty_day,
+    fluid_target,
+    fluid_total,
     history,
     is_complete,
     is_started,
+    merge_plan,
     next_week,
     now,
     period_stats,
@@ -34,9 +40,12 @@ from diary import (
     remove_extra,
     rest_of_week,
     set_eaten,
+    set_fluid_target,
     streak,
+    suggested_fluids_ml,
     swap_meal,
     to_plan_day,
+    undo_drink,
     week_start,
 )
 from pdf_generator import generate_shopping_list_pdf
@@ -62,10 +71,14 @@ from shopping import (
     to_txt,
 )
 from storage import diary_storage
-from styles import CSS, day_progress_html, dish_html, nutrition_html, title_html
+from styles import CSS, day_progress_html, dish_html, fluid_progress_html, nutrition_html, title_html
 
 BASE_DIR = Path(__file__).parent
 STREAK_DAYS = 120  # tak daleko wstecz liczymy serię dni
+QUICK_DRINKS = (  # nazwa, ml, ikona
+    ("Woda", 250, "💧"), ("Kawa", 200, "☕"), ("Herbata", 250, "🍵"), ("Butelka wody", 500, "🚰"),
+)
+OTHER_DRINKS = ("Woda", "Kawa", "Herbata", "Mleko lub kefir", "Sok", "Inny napój")
 NO_REPEAT_DAYS = 14  # nowy plan unika dań z kalendarza w tym zakresie
 CARDS_PER_PAGE = 12
 CARDS_PER_ROW = 2
@@ -187,9 +200,13 @@ def save_diary(days: Diary) -> None:
     load_diary.clear()
 
 
-def update_day(when: date, change: Callable[[DiaryDay], DiaryDay]) -> None:
+def update_day(
+    when: date, change: Callable[[DiaryDay], DiaryDay], create: bool = False
+) -> None:
     """Zmienia dzień na podstawie świeżych danych, a nie pamięci podręcznej."""
     day = diary_storage().get(when, when).get(when.isoformat())
+    if day is None and create:
+        day = empty_day()
     if day is None:
         raise ValueError("Tego dnia nie ma już w kalendarzu.")
     save_diary({when.isoformat(): change(day)})
@@ -456,7 +473,8 @@ def add_to_calendar_box(plan: list[dict[str, Any]], start: date) -> None:
     except (OSError, ValueError) as error:
         st.error(f"Kalendarz jest niedostępny. {error}")
         return
-    if existing == new_days:
+    existing = {iso: day for iso, day in existing.items() if day["meals"]}
+    if existing == merge_plan(new_days, existing):
         st.success("Ten plan jest w kalendarzu. Posiłki odhaczasz i zmieniasz w zakładce Dziennik.")
         return
     locked = [day for day in new_days if day in existing and is_started(existing[day])]
@@ -472,7 +490,7 @@ def add_to_calendar_box(plan: list[dict[str, Any]], start: date) -> None:
     label = "Zastąp plan w kalendarzu" if replaced else "Dodaj do kalendarza"
     if st.button(label, icon="📅", disabled=len(locked) == len(new_days)):
         try:
-            save_diary({day: data for day, data in new_days.items() if day not in locked})
+            save_diary(merge_plan(new_days, diary_storage().get(start, end)))
         except (OSError, ValueError) as error:
             st.error(str(error))
             return
@@ -519,10 +537,12 @@ def planner_tab(recipes: list[Recipe]) -> None:
 # --- Zakładka: dziennik ------------------------------------------------------
 
 
-def diary_action(when: date, change: Callable[[DiaryDay], DiaryDay]) -> None:
+def diary_action(
+    when: date, change: Callable[[DiaryDay], DiaryDay], create: bool = False
+) -> None:
     """Callback przycisków; błąd pokazuje się po odświeżeniu widoku."""
     try:
-        update_day(when, change)
+        update_day(when, change, create)
     except (OSError, ValueError) as error:
         st.session_state.diary_error = str(error)
 
@@ -544,7 +564,7 @@ def week_picker(diary: Diary, dates: list[date], today: date) -> None:
     def label(iso: str) -> str:
         day, entry = date.fromisoformat(iso), diary.get(iso)
         name = f"**Dziś** {day.day}.{day.month:02d}" if day == today else date_label(day)
-        if entry is None:
+        if entry is None or not entry["meals"]:
             return name
         return f"{name} ✅" if is_complete(entry) else f"{name} 🍽"
 
@@ -636,6 +656,82 @@ def extras_box(when: date, day: DiaryDay) -> None:
                 st.rerun()
 
 
+def drink(when: date, name: str, ml: int) -> None:
+    diary_action(when, lambda d: add_drink(d, name, ml, now()), create=True)
+
+
+def add_other_drink(when: date) -> None:
+    drink(when, st.session_state[f"drink_name_{when}"], st.session_state[f"drink_ml_{when}"])
+
+
+def save_fluid_target(when: date) -> None:
+    target = st.session_state[f"fluid_target_{when}"]
+    diary_action(when, lambda d: set_fluid_target(d, target), create=True)
+
+
+def fluids_box(when: date, today: date, day: DiaryDay | None) -> None:
+    """Płyny: jedno dotknięcie dodaje typową porcję."""
+    target = fluid_target(load_diary(today - timedelta(days=STREAK_DAYS), today), when)
+    drinks = (day or {}).get("drinks", [])
+    with st.container(key="panel_fluids"):
+        st.markdown("**Płyny**")
+        st.markdown(fluid_progress_html(fluid_total(day), target), unsafe_allow_html=True)
+        with st.container(horizontal=True):
+            for name, ml, icon in QUICK_DRINKS:
+                st.button(
+                    f"{name} {ml} ml", icon=icon, key=f"drink_{name}_{when}",
+                    on_click=drink, args=(when, name, ml),
+                )
+            with st.popover("Inna ilość", icon="➕"):
+                st.selectbox("Napój", OTHER_DRINKS, key=f"drink_name_{when}")
+                st.number_input("Ilość (ml)", 10, 3000, 300, 50, key=f"drink_ml_{when}")
+                st.caption("Kalorie słodkich napojów dopisz w „Dodaj coś spoza planu”.")
+                st.button(
+                    "Dodaj napój", key=f"drink_other_{when}", type="primary",
+                    on_click=add_other_drink, args=(when,),
+                )
+            if when == today:
+                with st.popover("Zmień cel", icon="🎯"):
+                    st.slider(
+                        "Dzienny cel napojów (ml)", 1000, 5000, target, 100,
+                        key=f"fluid_target_{when}", on_change=save_fluid_target, args=(when,),
+                    )
+                    weight = st.number_input(
+                        "Podpowiedź dla masy ciała (kg)", 30.0, 250.0, None, 1.0,
+                        help="Masa służy tylko do obliczenia i nie jest zapisywana.",
+                    )
+                    if weight:
+                        low, high = suggested_fluids_ml(weight)
+                        st.write(f"Orientacyjnie: **{low}–{high} ml** napojów dziennie.")
+                    st.caption(
+                        "W upał i przy wysiłku pij więcej. Przy chorobach serca lub nerek "
+                        "ilość płynów ustal z lekarzem."
+                    )
+        if drinks:
+            listed = ", ".join(
+                f"{d['added_at'][11:16]} {d['name'].lower()} {d['ml']} ml"
+                if d["added_at"][:10] == when.isoformat() else f"{d['name'].lower()} {d['ml']} ml"
+                for d in drinks
+            )
+            st.caption(f"Wypite: {listed}")
+            st.button(
+                f"Cofnij ostatni ({drinks[-1]['name'].lower()} {drinks[-1]['ml']} ml)",
+                key=f"drink_undo_{when}", on_click=diary_action, args=(when, undo_drink),
+            )
+
+
+def fluid_chart(diary: Diary, dates: list[date], targets: Diary) -> alt.LayerChart:
+    rows = [
+        {
+            "Dzień": date_label(day),
+            "Wypite (ml)": fluid_total(diary.get(day.isoformat())),
+            "Cel (ml)": fluid_target(targets, day),
+        }
+        for day in dates
+    ]
+    return goal_chart(rows, "Wypite (ml)", "Cel (ml)", "#0284c7")
+
+
 def kcal_chart(diary: Diary, dates: list[date]) -> alt.LayerChart:
     """Zjedzone kalorie dzień po dniu; kreska oznacza cel."""
     rows = []
@@ -646,20 +742,25 @@ def kcal_chart(diary: Diary, dates: list[date]) -> alt.LayerChart:
             "Zjedzone (kcal)": eaten_totals(entry)["kcal"] if entry else 0,
             "Cel (kcal)": entry["target_kcal"] if entry else None,
         })
-    size = 28 if len(dates) <= 7 else 12
+    return goal_chart(rows, "Zjedzone (kcal)", "Cel (kcal)", "#15803d")
+
+
+def goal_chart(rows: list[dict[str, Any]], value: str, goal: str, color: str) -> alt.LayerChart:
+    """Słupki dzień po dniu z kreską celu."""
+    size = 28 if len(rows) <= 7 else 12
     base = alt.Chart(alt.Data(values=rows)).encode(
         x=alt.X("Dzień:N", sort=None, title=None, axis=alt.Axis(
             labelAngle=0, labelOverlap=True, ticks=False, domainColor="#cfd8d1",
         )),
-        tooltip=["Dzień:N", "Zjedzone (kcal):Q", "Cel (kcal):Q"],
+        tooltip=["Dzień:N", f"{value}:Q", f"{goal}:Q"],
     )
     bars = base.mark_bar(
-        color="#15803d", size=size, cornerRadiusTopLeft=4, cornerRadiusTopRight=4
-    ).encode(y=alt.Y("Zjedzone (kcal):Q", title=None, axis=alt.Axis(
+        color=color, size=size, cornerRadiusTopLeft=4, cornerRadiusTopRight=4
+    ).encode(y=alt.Y(f"{value}:Q", title=None, axis=alt.Axis(
         tickCount=4, format="d", domain=False, ticks=False, gridColor="#e9eee7",
     )))
-    goal = base.mark_tick(color="#1f2a22", thickness=2, size=size + 10).encode(y="Cel (kcal):Q")
-    return (bars + goal).properties(height=240, background="transparent")
+    marks = base.mark_tick(color="#1f2a22", thickness=2, size=size + 10).encode(y=f"{goal}:Q")
+    return (bars + marks).properties(height=240, background="transparent")
 
 
 def stats_box(selected_week: list[date], today: date) -> None:
@@ -676,10 +777,11 @@ def stats_box(selected_week: list[date], today: date) -> None:
     dates = selected_week if period == "week" else dates_between(today - timedelta(days=29), today)
     diary = load_diary(dates[0], dates[-1])
     stats = period_stats(diary, dates, today)
-    days_in_row = streak(load_diary(today - timedelta(days=STREAK_DAYS), today), today)
+    recent = load_diary(today - timedelta(days=STREAK_DAYS), today)
+    days_in_row = streak(recent, today)
 
     average = stats["average"]
-    boxes = st.columns(4)
+    boxes = st.columns(5)
     boxes[0].metric(
         "Średnio dziennie", f"{format_number(average['kcal'], 0)} kcal" if average else "–",
         help="Liczone z zakończonych dni, w których jest jakiś wpis.",
@@ -689,6 +791,13 @@ def stats_box(selected_week: list[date], today: date) -> None:
     boxes[2].metric("Dni w celu", f"{stats['days_on_target']} z {stats['finished_days']}",
                     help="Zakończone dni, które różnią się od celu o najwyżej 10%.")
     boxes[3].metric("Dni z rzędu z wpisem", f"🔥 {days_in_row}" if days_in_row else "0")
+    fluids = average_fluids(diary, dates, today)
+    boxes[4].metric("Średnio płynów", f"{fluids} ml" if fluids else "–",
+                    help="Liczone z zakończonych dni, w których zapisano napoje.")
+    if any(fluid_total(diary.get(day.isoformat())) for day in dates):
+        with st.container(key="panel_fluid_chart"):
+            st.markdown("**Wypite płyny w ml** (czarna kreska to cel dnia)")
+            st.altair_chart(fluid_chart(diary, dates, recent), width="stretch")
 
     rows = history(diary, dates)
     if not rows:
@@ -723,7 +832,9 @@ def diary_tab(recipes: list[Recipe]) -> None:
         diary = load_diary(week[0], week[-1])
         week_picker(diary, week, today)
         day = diary.get(selected.isoformat())
-        if day is None:
+        if day is None or not day["meals"]:
+            if selected <= today:
+                fluids_box(selected, today, day)
             st.info(
                 f"Na {date_label(selected)} nie ma planu. Wygeneruj go w zakładce "
                 "„Planer Jadłospisu” i kliknij „Dodaj do kalendarza”."
@@ -734,6 +845,8 @@ def diary_tab(recipes: list[Recipe]) -> None:
                     day_progress_html(eaten_totals(day), planned_totals(day), day["target_kcal"]),
                     unsafe_allow_html=True,
                 )
+            if selected <= today:
+                fluids_box(selected, today, day)
             by_id = {recipe["id"]: recipe for recipe in recipes}
             planned = {meal["name"] for entry in diary.values() for meal in entry["meals"]}
             for meal in day["meals"]:
@@ -759,10 +872,10 @@ def shopping_sources(recipes: list[Recipe]) -> dict[str, list[dict[str, Any]]]:
     by_id = {recipe["id"]: recipe for recipe in recipes}
     sources: dict[str, list[dict[str, Any]]] = {}
     for start, end in (rest_of_week(today), next_week(today)):
-        days = load_diary(start, end)
+        days = [day for day in load_diary(start, end).values() if day["meals"]]
         if days:
             sources[f"Kalendarz: {range_label(start, end)}"] = [
-                to_plan_day(day, by_id, number) for number, day in enumerate(days.values(), 1)
+                to_plan_day(day, by_id, number) for number, day in enumerate(days, 1)
             ]
     if plan := st.session_state.get("plan"):
         sources[f"Plan z planera: {days_label(len(plan))} ({plan[0]['target_kcal']} kcal)"] = plan

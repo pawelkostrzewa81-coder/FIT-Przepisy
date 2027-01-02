@@ -3,7 +3,9 @@
 Dzień dziennika to słownik (klucz w zapisie: data ISO):
     {"target_kcal": 2000,
      "meals": [{"slot", "recipe_id", "name", "portions", "nutrition", "eaten_at"}],
-     "extras": [{"name", "nutrition", "added_at"}]}
+     "extras": [{"name", "nutrition", "added_at"}],
+     "drinks": [{"name", "ml", "added_at"}], "fluid_target_ml": 2500}
+Dwa ostatnie pola są opcjonalne. Dzień z samymi płynami ma puste `meals`.
 Nazwa i wartości odżywcze są zapisane przy posiłku, więc historia nie zmienia
 się po aktualizacji bazy przepisów. `eaten_at` to None albo czas zjedzenia.
 """
@@ -24,6 +26,10 @@ Diary = dict[str, DiaryDay]
 TIMEZONE = ZoneInfo("Europe/Warsaw")
 NUTRIENTS = ("kcal", "protein_g", "fat_g", "carbs_g")
 ON_TARGET = 0.10  # dzień „w celu”: do 10% różnicy
+DEFAULT_FLUID_TARGET_ML = 2500
+# Zalecenie 30–35 ml wody na kg masy ciała, z czego około 20% daje jedzenie.
+FLUID_ML_PER_KG = (30, 35)
+FLUID_SHARE_FROM_DRINKS = 0.8
 WEEKDAYS = ("pn", "wt", "śr", "czw", "pt", "sob", "nd")
 
 
@@ -82,6 +88,20 @@ def diary_from_plan(plan: list[DayPlan], start: date) -> Diary:
     }
 
 
+def empty_day() -> DiaryDay:
+    return {"target_kcal": None, "meals": [], "extras": []}
+
+
+def merge_plan(new_days: Diary, existing: Diary) -> Diary:
+    """Nowe dni do zapisania: bez dni już rozpoczętych, z zachowaniem płynów."""
+    kept = ("drinks", "fluid_target_ml")
+    return {
+        iso: {**day, **{key: old[key] for key in kept if key in old}}
+        for iso, day in new_days.items()
+        if not is_started(old := existing.get(iso, empty_day()))
+    }
+
+
 def is_started(day: DiaryDay) -> bool:
     """Czy coś już zjedzono; takiego dnia nowy plan nie nadpisuje."""
     return bool(day["extras"]) or any(meal["eaten_at"] for meal in day["meals"])
@@ -136,6 +156,55 @@ def remove_extra(day: DiaryDay, added_at: str, name: str) -> DiaryDay:
             del changed["extras"][index]
             break
     return changed
+
+
+# --- Płyny -------------------------------------------------------------------
+
+
+def add_drink(day: DiaryDay, name: str, ml: int, added_at: datetime) -> DiaryDay:
+    if ml <= 0:
+        raise ValueError("Podaj ilość większą od zera.")
+    changed = copy.deepcopy(day)
+    changed.setdefault("drinks", []).append({
+        "name": name, "ml": ml, "added_at": added_at.isoformat(timespec="seconds"),
+    })
+    return changed
+
+
+def undo_drink(day: DiaryDay) -> DiaryDay:
+    """Usuwa ostatnio dodany napój."""
+    return {**day, "drinks": day.get("drinks", [])[:-1]}
+
+
+def set_fluid_target(day: DiaryDay, ml: int) -> DiaryDay:
+    return {**day, "fluid_target_ml": ml}
+
+
+def fluid_total(day: DiaryDay | None) -> int:
+    return sum(drink["ml"] for drink in (day or {}).get("drinks", []))
+
+
+def fluid_target(diary: Diary, when: date) -> int:
+    """Cel ustawiony danego dnia albo ostatnio przed nim."""
+    last = when.isoformat()
+    targets = {iso: day["fluid_target_ml"] for iso, day in diary.items()
+               if iso <= last and "fluid_target_ml" in day}
+    return targets[max(targets)] if targets else DEFAULT_FLUID_TARGET_ML
+
+
+def suggested_fluids_ml(weight_kg: float) -> tuple[int, int]:
+    """Orientacyjny zakres samych napojów, zaokrąglony do 100 ml."""
+    low, high = (
+        round(weight_kg * ml * FLUID_SHARE_FROM_DRINKS / 100) * 100 for ml in FLUID_ML_PER_KG
+    )
+    return low, high
+
+
+def average_fluids(diary: Diary, dates: list[date], today: date) -> int | None:
+    """Średnia z zakończonych dni, w których zapisano płyny."""
+    totals = [fluid_total(diary.get(day.isoformat())) for day in dates if day < today]
+    logged = [total for total in totals if total]
+    return round(sum(logged) / len(logged)) if logged else None
 
 
 # --- Sumy i statystyki -------------------------------------------------------

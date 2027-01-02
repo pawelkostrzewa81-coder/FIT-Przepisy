@@ -1,4 +1,4 @@
-"""Interfejs Streamlit: baza przepisów, planer jadłospisu i lista zakupów.
+"""Interfejs Streamlit: dziennik, baza przepisów, planer jadłospisu i lista zakupów.
 
 Uruchomienie: streamlit run app.py
 """
@@ -6,13 +6,39 @@ Uruchomienie: streamlit run app.py
 from __future__ import annotations
 
 import math
+from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+import altair as alt
 import requests
 import streamlit as st
 from streamlit_lottie import st_lottie
 
+from diary import (
+    Diary,
+    DiaryDay,
+    add_extra,
+    date_label,
+    dates_between,
+    diary_from_plan,
+    eaten_totals,
+    history,
+    is_complete,
+    is_started,
+    next_week,
+    now,
+    period_stats,
+    planned_totals,
+    range_label,
+    remove_extra,
+    rest_of_week,
+    set_eaten,
+    streak,
+    swap_meal,
+    to_plan_day,
+    week_start,
+)
 from pdf_generator import generate_shopping_list_pdf
 from planner import (
     generate_meal_plan,
@@ -35,9 +61,12 @@ from shopping import (
     to_csv,
     to_txt,
 )
-from styles import CSS, dish_html, nutrition_html, title_html
+from storage import diary_storage
+from styles import CSS, day_progress_html, dish_html, nutrition_html, title_html
 
 BASE_DIR = Path(__file__).parent
+STREAK_DAYS = 120  # tak daleko wstecz liczymy serię dni
+NO_REPEAT_DAYS = 14  # nowy plan unika dań z kalendarza w tym zakresie
 CARDS_PER_PAGE = 12
 CARDS_PER_ROW = 2
 ALL_CATEGORIES = "Wszystkie"
@@ -145,6 +174,27 @@ def recipe_dialog(recipe: Recipe, portions: float) -> None:
         st.rerun()
 
 
+# --- Kalendarz: odczyt i zapis ------------------------------------------------
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def load_diary(start: date, end: date) -> Diary:
+    return diary_storage().get(start, end)
+
+
+def save_diary(days: Diary) -> None:
+    diary_storage().put(days)
+    load_diary.clear()
+
+
+def update_day(when: date, change: Callable[[DiaryDay], DiaryDay]) -> None:
+    """Zmienia dzień na podstawie świeżych danych, a nie pamięci podręcznej."""
+    day = diary_storage().get(when, when).get(when.isoformat())
+    if day is None:
+        raise ValueError("Tego dnia nie ma już w kalendarzu.")
+    save_diary({when.isoformat(): change(day)})
+
+
 # --- Zakładka 1: baza przepisów ----------------------------------------------
 
 
@@ -200,15 +250,21 @@ def recipes_tab(recipes: list[Recipe]) -> None:
 
 
 @st.dialog("Podmień potrawę", width="large")
-def swap_dialog(day: dict[str, Any], slot: str, recipes: list[Recipe]) -> None:
-    plan = st.session_state.plan
+def swap_dialog(
+    day: dict[str, Any],
+    day_name: str,
+    slot: str,
+    recipes: list[Recipe],
+    planned: set[str],
+    on_confirm: Callable[[Recipe], None],
+) -> None:
+    """Wybór innego dania. `on_confirm` zapisuje zmianę albo zgłasza wyjątek."""
     current = next(m["recipe"] for m in day["meals"] if m["slot"] == slot)
     current_kcal = current["nutrition_total"]["kcal"]
     limit = meal_kcal_limit(day, slot)
-    planned = {m["recipe"]["name"] for d in plan for m in d["meals"]}
     options = get_alternative_meals(current, limit, recipes=recipes, exclude_names=planned)
 
-    st.write(f"**Dzień {day['day']}, {slot.lower()}:** {current['name']}")
+    st.write(f"**{day_name}, {slot.lower()}:** {current['name']}")
     st.caption(
         f"Obecnie {format_number(current_kcal, 0)} kcal, limit dla tego posiłku: "
         f"{format_number(limit, 0)} kcal (porcja: {format_number(current['servings'])})."
@@ -234,16 +290,19 @@ def swap_dialog(day: dict[str, Any], slot: str, recipes: list[Recipe]) -> None:
         )
         st.caption(f"Całkowity czas przygotowania: {chosen['total_time_min']} min")
         if st.button("Zatwierdź zmianę", type="primary"):
-            changed = replace_meal(plan, day["day"], slot, chosen)
-            name = st.session_state.get("active_plan")
-            if name:
-                try:
-                    save_plan(name, changed, overwrite=True)
-                except (OSError, ValueError) as error:
-                    st.error(f"Nie udało się zapisać zmiany w planie „{name}”. {error}")
-                    return
-            st.session_state.plan = changed
+            try:
+                on_confirm(chosen)
+            except (OSError, ValueError) as error:
+                st.error(f"Nie udało się podmienić dania. {error}")
+                return
             st.rerun()
+
+
+def swap_in_plan(day_number: int, slot: str, recipe: Recipe) -> None:
+    changed = replace_meal(st.session_state.plan, day_number, slot, recipe)
+    if name := st.session_state.get("active_plan"):
+        save_plan(name, changed, overwrite=True)
+    st.session_state.plan = changed
 
 
 def meal_card(day: dict[str, Any], meal: dict[str, Any], recipes: list[Recipe]) -> None:
@@ -261,14 +320,18 @@ def meal_card(day: dict[str, Any], meal: dict[str, Any], recipes: list[Recipe]) 
                 original = next(r for r in recipes if r["id"] == recipe["id"])
                 recipe_dialog(original, float(recipe["servings"]))
             if st.button("🔄 Podmień potrawę", key=f"swap_{day['day']}_{slot}", width="stretch"):
-                swap_dialog(day, slot, recipes)
+                planned = {m["recipe"]["name"] for d in st.session_state.plan for m in d["meals"]}
+                swap_dialog(
+                    day, f"Dzień {day['day']}", slot, recipes, planned,
+                    lambda chosen: swap_in_plan(day["day"], slot, chosen),
+                )
 
 
-def show_day(day: dict[str, Any], recipes: list[Recipe]) -> None:
+def show_day(day: dict[str, Any], recipes: list[Recipe], when: date | None) -> None:
     difference = day["nutrition_total"]["kcal"] - day["target_kcal"]
     sign = "+" if difference > 0 else ""
     st.space("small")
-    st.subheader(f"Dzień {day['day']}")
+    st.subheader(f"Dzień {day['day']}" + (f" · {date_label(when)}" if when else ""))
     show_nutrition(day["nutrition_total"], large=True)
     st.caption(f"Różnica względem celu: {sign}{format_number(difference, 0)} kcal")
     for meal in day["meals"]:
@@ -283,8 +346,19 @@ def set_plan(plan: list[dict[str, Any]], name: str | None) -> None:
     st.session_state.plan_number = st.session_state.get("plan_number", 0) + 1
 
 
+def planner_defaults() -> dict[str, Any]:
+    """Wartości startowe ustawień planera.
+
+    Trafiają do kontrolek przez `value`, a nie przez klucz w session_state:
+    ten drugi sposób gubi wartość, gdy kolejne kliknięcie przerwie odświeżanie.
+    Nowa `version` zmienia klucze kontrolek, czyli ustawia je od nowa.
+    """
+    return st.session_state.get(
+        "planner_defaults", {"version": 0, "target": 2000, "scope": "this_week", "days": 7}
+    )
+
+
 def load_selected_plan(recipes: list[Recipe]) -> None:
-    """Callback: działa przed rysowaniem suwaków, więc może je ustawić."""
     name = st.session_state.plan_to_load
     try:
         plan = load_plan(name, recipes)
@@ -292,8 +366,12 @@ def load_selected_plan(recipes: list[Recipe]) -> None:
         st.session_state.plan_error = str(error)
         return
     set_plan(plan, name)
-    st.session_state.target_kcal = plan[0]["target_kcal"]
-    st.session_state.days_count = len(plan)
+    st.session_state.planner_defaults = {
+        "version": planner_defaults()["version"] + 1,
+        "target": plan[0]["target_kcal"],
+        "scope": "custom",
+        "days": len(plan),
+    }
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -335,26 +413,97 @@ def save_plan_box() -> None:
         st.rerun()
 
 
+def plan_range_box() -> tuple[date, int]:
+    """Zakres dat planu: reszta tygodnia, pełny następny tydzień lub własny."""
+    today = now().date()
+    ranges = {"this_week": rest_of_week(today), "next_week": next_week(today)}
+    labels = {
+        "this_week": f"Ten tydzień ({range_label(*ranges['this_week'])})",
+        "next_week": f"Przyszły tydzień ({range_label(*ranges['next_week'])})",
+        "custom": "Własny zakres",
+    }
+    defaults = planner_defaults()
+    scope = st.radio(
+        "Zakres planu", list(labels), list(labels).index(defaults["scope"]),
+        format_func=labels.get, horizontal=True, key=f"plan_scope_{defaults['version']}",
+    )
+    if scope != "custom":
+        start, end = ranges[scope]
+        return start, (end - start).days + 1
+    start_box, days_box = st.columns(2)
+    start = start_box.date_input("Pierwszy dzień", today, min_value=today, format="DD.MM.YYYY")
+    return start, days_box.slider(
+        "Liczba dni", 1, 14, defaults["days"], key=f"days_count_{defaults['version']}"
+    )
+
+
+def fresh_recipes(recipes: list[Recipe], start: date) -> list[Recipe]:
+    """Przepisy bez dań, które są w kalendarzu w pobliżu nowego planu."""
+    margin = timedelta(days=NO_REPEAT_DAYS)
+    try:
+        nearby = load_diary(start - margin, start + margin)
+    except (OSError, ValueError):
+        return recipes  # bez kalendarza plan i tak może powstać
+    names = {meal["name"] for day in nearby.values() for meal in day["meals"]}
+    return [recipe for recipe in recipes if recipe["name"] not in names]
+
+
+def add_to_calendar_box(plan: list[dict[str, Any]], start: date) -> None:
+    new_days = diary_from_plan(plan, start)
+    end = start + timedelta(days=len(plan) - 1)
+    try:
+        existing = load_diary(start, end)
+    except (OSError, ValueError) as error:
+        st.error(f"Kalendarz jest niedostępny. {error}")
+        return
+    if existing == new_days:
+        st.success("Ten plan jest w kalendarzu. Posiłki odhaczasz i zmieniasz w zakładce Dziennik.")
+        return
+    locked = [day for day in new_days if day in existing and is_started(existing[day])]
+    replaced = [day for day in new_days if day in existing and day not in locked]
+
+    def names(days: list[str]) -> str:
+        return ", ".join(date_label(date.fromisoformat(day)) for day in days)
+
+    if locked:
+        st.info(f"Bez zmian zostaną dni, w których już coś zjedzono: {names(locked)}.")
+    if replaced:
+        st.warning(f"W kalendarzu jest już plan na: {names(replaced)}. Zostanie zastąpiony.")
+    label = "Zastąp plan w kalendarzu" if replaced else "Dodaj do kalendarza"
+    if st.button(label, icon="📅", disabled=len(locked) == len(new_days)):
+        try:
+            save_diary({day: data for day, data in new_days.items() if day not in locked})
+        except (OSError, ValueError) as error:
+            st.error(str(error))
+            return
+        st.toast("Plan jest w kalendarzu. Otwórz zakładkę Dziennik.")
+        st.rerun()
+
+
 def planner_tab(recipes: list[Recipe]) -> None:
     load_plan_box(recipes)
-    st.session_state.setdefault("target_kcal", 2000)
-    st.session_state.setdefault("days_count", 7)
-    kcal_box, days_box = st.columns(2)
-    target = kcal_box.slider("Dzienny cel kaloryczny (kcal)", 1500, 3500, step=50, key="target_kcal")
-    days = days_box.slider("Liczba dni", 1, 14, key="days_count")
+    defaults = planner_defaults()
+    target = st.slider(
+        "Dzienny cel kaloryczny (kcal)", 1500, 3500, defaults["target"], 50,
+        key=f"target_kcal_{defaults['version']}",
+    )
+    start, days = plan_range_box()
 
     if st.button("Generuj plan", type="primary"):
-        set_plan(generate_meal_plan(target, days, recipes), name=None)
+        set_plan(generate_meal_plan(target, days, fresh_recipes(recipes, start)), name=None)
 
     plan = st.session_state.get("plan")
     if not plan:
-        st.info("Ustaw cel i liczbę dni, a potem wygeneruj plan.")
+        st.info("Ustaw cel i zakres dat, a potem wygeneruj plan.")
         return
-    if (plan[0]["target_kcal"], len(plan)) != (target, days):
+    matches = (plan[0]["target_kcal"], len(plan)) == (target, days)
+    if not matches:
         st.warning(
             f"Poniżej jest plan na {days_label(len(plan))} po {plan[0]['target_kcal']} kcal. "
             "Wygeneruj go ponownie, aby użyć nowych ustawień."
         )
+    else:
+        add_to_calendar_box(plan, start)
 
     save_plan_box()
     average = {
@@ -363,8 +512,237 @@ def planner_tab(recipes: list[Recipe]) -> None:
     }
     st.markdown("#### Średnio dziennie")
     show_nutrition(average, large=True)
-    for day in plan:
-        show_day(day, recipes)
+    for offset, day in enumerate(plan):
+        show_day(day, recipes, start + timedelta(days=offset) if matches else None)
+
+
+# --- Zakładka: dziennik ------------------------------------------------------
+
+
+def diary_action(when: date, change: Callable[[DiaryDay], DiaryDay]) -> None:
+    """Callback przycisków; błąd pokazuje się po odświeżeniu widoku."""
+    try:
+        update_day(when, change)
+    except (OSError, ValueError) as error:
+        st.session_state.diary_error = str(error)
+
+
+def shift_week(days: int) -> None:
+    st.session_state.diary_date += timedelta(days=days)
+
+
+def show_today() -> None:
+    st.session_state.diary_date = now().date()
+
+
+def pick_day() -> None:
+    if st.session_state.diary_pick:
+        st.session_state.diary_date = date.fromisoformat(st.session_state.diary_pick)
+
+
+def week_picker(diary: Diary, dates: list[date], today: date) -> None:
+    def label(iso: str) -> str:
+        day, entry = date.fromisoformat(iso), diary.get(iso)
+        name = f"**Dziś** {day.day}.{day.month:02d}" if day == today else date_label(day)
+        if entry is None:
+            return name
+        return f"{name} ✅" if is_complete(entry) else f"{name} 🍽"
+
+    st.session_state.diary_pick = st.session_state.diary_date.isoformat()
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.button("‹", key="week_back", help="Poprzedni tydzień", on_click=shift_week, args=(-7,))
+        st.segmented_control(
+            "Dzień", [d.isoformat() for d in dates], format_func=label, key="diary_pick",
+            on_change=pick_day, label_visibility="collapsed",
+        )
+        st.button("›", key="week_next", help="Następny tydzień", on_click=shift_week, args=(7,))
+        if st.session_state.diary_date != today:
+            st.button("Wróć do dziś", key="week_today", on_click=show_today)
+
+
+def diary_meal_card(
+    when: date, today: date, day: DiaryDay, meal: dict[str, Any], by_id: dict[str, Recipe],
+    planned: set[str],
+) -> None:
+    slot, recipe, eaten_at = meal["slot"], by_id.get(meal["recipe_id"]), meal["eaten_at"]
+    state = "eaten" if eaten_at else "open"
+    suffix = f"{when}_{slot}"
+    with st.container(key=f"card_{state}_{suffix}"):
+        photo, details, actions = st.columns([2, 6, 3], vertical_alignment="center")
+        with photo:
+            if recipe:
+                show_image(recipe)
+        with details:
+            meta = [time_label(recipe)] if recipe else []
+            meta.append(f"🍽 {portions_label(meal['portions'])}")
+            if eaten_at:
+                same_day = eaten_at[:10] == when.isoformat()
+                meta.append(f"✅ Zjedzone o {eaten_at[11:16]}" if same_day else "✅ Zjedzone")
+            st.markdown(dish_html(meal["name"], meta, slot), unsafe_allow_html=True)
+            show_nutrition(meal["nutrition"])
+        with actions:
+            if eaten_at:
+                st.button(
+                    "Cofnij zjedzenie", key=f"undo_{suffix}", width="stretch",
+                    on_click=diary_action, args=(when, lambda d: set_eaten(d, slot, None)),
+                )
+            else:
+                st.button(
+                    "Zjedzone", icon="✅", key=f"eat_{suffix}", type="primary", width="stretch",
+                    disabled=when > today,
+                    help="Posiłek odhaczysz w dniu, na który jest zaplanowany." if when > today else None,
+                    on_click=diary_action, args=(when, lambda d: set_eaten(d, slot, now())),
+                )
+                if st.button(
+                    "🔄 Podmień potrawę", key=f"swap_diary_{suffix}", width="stretch",
+                    disabled=recipe is None,
+                ):
+                    swap_dialog(
+                        to_plan_day(day, by_id), date_label(when), slot, list(by_id.values()),
+                        planned,
+                        lambda chosen: update_day(when, lambda d: swap_meal(d, slot, chosen)),
+                    )
+            if recipe and st.button("🔍 Pełny przepis", key=f"recipe_{suffix}", width="stretch"):
+                recipe_dialog(recipe, float(meal["portions"]))
+
+
+def extras_box(when: date, day: DiaryDay) -> None:
+    for index, extra in enumerate(day["extras"]):
+        text, button = st.columns([8, 3], vertical_alignment="center")
+        with text:
+            st.markdown(dish_html(extra["name"], [], "Poza planem"), unsafe_allow_html=True)
+            show_nutrition(extra["nutrition"])
+        button.button(
+            "Usuń", key=f"extra_{when}_{index}", width="stretch", on_click=diary_action,
+            args=(when, lambda d, e=extra: remove_extra(d, e["added_at"], e["name"])),
+        )
+    with st.expander("➕ Dodaj coś spoza planu"):
+        with st.form(f"extra_form_{when}", clear_on_submit=True, border=False):
+            name = st.text_input("Co zjedzono?", placeholder="np. baton, kawa z mlekiem")
+            boxes = st.columns(4)
+            nutrition = {
+                key: box.number_input(label, min_value=0, step=step)
+                for box, (label, key, step) in zip(boxes, [
+                    ("Kalorie (kcal)", "kcal", 10), ("Białko (g)", "protein_g", 1),
+                    ("Tłuszcze (g)", "fat_g", 1), ("Węglowodany (g)", "carbs_g", 1),
+                ])
+            }
+            if st.form_submit_button("Dodaj"):
+                try:
+                    update_day(when, lambda d: add_extra(d, name, nutrition, now()))
+                except (OSError, ValueError) as error:
+                    st.error(str(error))
+                    return
+                st.rerun()
+
+
+def kcal_chart(diary: Diary, dates: list[date]) -> alt.LayerChart:
+    """Zjedzone kalorie dzień po dniu; kreska oznacza cel."""
+    rows = []
+    for day in dates:
+        entry = diary.get(day.isoformat())
+        rows.append({
+            "Dzień": date_label(day),
+            "Zjedzone (kcal)": eaten_totals(entry)["kcal"] if entry else 0,
+            "Cel (kcal)": entry["target_kcal"] if entry else None,
+        })
+    size = 28 if len(dates) <= 7 else 12
+    base = alt.Chart(alt.Data(values=rows)).encode(
+        x=alt.X("Dzień:N", sort=None, title=None, axis=alt.Axis(
+            labelAngle=0, labelOverlap=True, ticks=False, domainColor="#cfd8d1",
+        )),
+        tooltip=["Dzień:N", "Zjedzone (kcal):Q", "Cel (kcal):Q"],
+    )
+    bars = base.mark_bar(
+        color="#15803d", size=size, cornerRadiusTopLeft=4, cornerRadiusTopRight=4
+    ).encode(y=alt.Y("Zjedzone (kcal):Q", title=None, axis=alt.Axis(
+        tickCount=4, format="d", domain=False, ticks=False, gridColor="#e9eee7",
+    )))
+    goal = base.mark_tick(color="#1f2a22", thickness=2, size=size + 10).encode(y="Cel (kcal):Q")
+    return (bars + goal).properties(height=240, background="transparent")
+
+
+def stats_box(selected_week: list[date], today: date) -> None:
+    st.space("small")
+    st.subheader("Statystyki")
+    options = {
+        "week": f"Tydzień {range_label(selected_week[0], selected_week[-1])}",
+        "month": "Ostatnie 30 dni",
+    }
+    period = st.radio(
+        "Okres", list(options), format_func=options.get, horizontal=True,
+        label_visibility="collapsed", key="stats_period",
+    )
+    dates = selected_week if period == "week" else dates_between(today - timedelta(days=29), today)
+    diary = load_diary(dates[0], dates[-1])
+    stats = period_stats(diary, dates, today)
+    days_in_row = streak(load_diary(today - timedelta(days=STREAK_DAYS), today), today)
+
+    average = stats["average"]
+    boxes = st.columns(4)
+    boxes[0].metric(
+        "Średnio dziennie", f"{format_number(average['kcal'], 0)} kcal" if average else "–",
+        help="Liczone z zakończonych dni, w których jest jakiś wpis.",
+    )
+    boxes[1].metric("Zjedzone posiłki", f"{stats['meals_eaten']} z {stats['meals_planned']}",
+                    help="Z zaplanowanych do dziś włącznie.")
+    boxes[2].metric("Dni w celu", f"{stats['days_on_target']} z {stats['finished_days']}",
+                    help="Zakończone dni, które różnią się od celu o najwyżej 10%.")
+    boxes[3].metric("Dni z rzędu z wpisem", f"🔥 {days_in_row}" if days_in_row else "0")
+
+    rows = history(diary, dates)
+    if not rows:
+        st.info("Tu pojawią się wykres i historia, gdy oznaczysz pierwszy posiłek jako zjedzony.")
+        return
+    if average:
+        st.markdown("**Średnie makroskładniki**")
+        show_nutrition(average)
+    with st.container(key="panel_chart"):
+        st.markdown("**Zjedzone kalorie** (czarna kreska to cel dnia)")
+        st.altair_chart(kcal_chart(diary, dates), width="stretch")
+    with st.expander(f"Co zjedzono ({len(rows)})", expanded=True):
+        st.dataframe(
+            [{
+                "Data": date_label(row["date"]), "Posiłek": row["slot"], "Danie": row["name"],
+                "Kalorie (kcal)": row["kcal"], "Białko (g)": row["protein_g"],
+                "Tłuszcze (g)": row["fat_g"], "Węglowodany (g)": row["carbs_g"],
+            } for row in rows],
+            hide_index=True, width="stretch",
+        )
+
+
+def diary_tab(recipes: list[Recipe]) -> None:
+    today = now().date()
+    st.session_state.setdefault("diary_date", today)
+    selected = st.session_state.diary_date
+    monday = week_start(selected)
+    week = dates_between(monday, monday + timedelta(days=6))
+    if error_text := st.session_state.pop("diary_error", None):
+        st.error(error_text)
+    try:
+        diary = load_diary(week[0], week[-1])
+        week_picker(diary, week, today)
+        day = diary.get(selected.isoformat())
+        if day is None:
+            st.info(
+                f"Na {date_label(selected)} nie ma planu. Wygeneruj go w zakładce "
+                "„Planer Jadłospisu” i kliknij „Dodaj do kalendarza”."
+            )
+        else:
+            with st.container(key="panel_day"):
+                st.markdown(
+                    day_progress_html(eaten_totals(day), planned_totals(day), day["target_kcal"]),
+                    unsafe_allow_html=True,
+                )
+            by_id = {recipe["id"]: recipe for recipe in recipes}
+            planned = {meal["name"] for entry in diary.values() for meal in entry["meals"]}
+            for meal in day["meals"]:
+                diary_meal_card(selected, today, day, meal, by_id, planned)
+            if selected <= today:
+                extras_box(selected, day)
+        stats_box(week, today)
+    except (OSError, ValueError) as error:
+        st.error(f"Dziennik jest niedostępny. {error}")
 
 
 # --- Zakładka 3: lista zakupów -----------------------------------------------
@@ -375,14 +753,35 @@ def shopping_pdf(items: list[dict[str, Any]], title: str) -> bytes:
     return generate_shopping_list_pdf(items, title)
 
 
-def shopping_tab() -> None:
-    plan = st.session_state.get("plan")
-    if not plan:
+def shopping_sources(recipes: list[Recipe]) -> dict[str, list[dict[str, Any]]]:
+    """Dostępne listy: nazwa -> plan. Z kalendarza liczą się dni od dziś."""
+    today = now().date()
+    by_id = {recipe["id"]: recipe for recipe in recipes}
+    sources: dict[str, list[dict[str, Any]]] = {}
+    for start, end in (rest_of_week(today), next_week(today)):
+        days = load_diary(start, end)
+        if days:
+            sources[f"Kalendarz: {range_label(start, end)}"] = [
+                to_plan_day(day, by_id, number) for number, day in enumerate(days.values(), 1)
+            ]
+    if plan := st.session_state.get("plan"):
+        sources[f"Plan z planera: {days_label(len(plan))} ({plan[0]['target_kcal']} kcal)"] = plan
+    return sources
+
+
+def shopping_tab(recipes: list[Recipe]) -> None:
+    try:
+        sources = shopping_sources(recipes)
+    except (OSError, ValueError) as error:
+        st.error(f"Kalendarz jest niedostępny. {error}")
+        return
+    if not sources:
         st.info("Najpierw wygeneruj plan w zakładce „Planer Jadłospisu”.")
         return
 
-    items = generate_shopping_list(plan)
-    title = f"Lista zakupów na {days_label(len(plan))} ({plan[0]['target_kcal']} kcal dziennie)"
+    source = st.radio("Zakupy na", list(sources), horizontal=True)
+    items = generate_shopping_list(sources[source])
+    title = f"Lista zakupów – {source.split(': ', 1)[1]}"
     lead = (
         f"Liczba produktów: {len(items)}. Sztuki i opakowania są zaokrąglone w górę, "
         "w nawiasie jest faktyczne zużycie."
@@ -402,7 +801,7 @@ def shopping_tab() -> None:
         "Pobierz .csv", to_csv(items), "lista_zakupow.csv", "text/csv", width="stretch"
     )
 
-    number = st.session_state.plan_number
+    number = f"{source}_{st.session_state.get('plan_number', 0)}"
     columns = st.columns(2)
     heights = [0, 0]  # kolejny dział trafia do krótszej kolumny
     for position, (category, group) in enumerate(group_by_category(items).items()):
@@ -431,13 +830,17 @@ def main() -> None:
         st.stop()
     recipes = get_recipes(path.stat().st_mtime)
 
-    base, planner, shopping = st.tabs(["Baza Przepisów", "Planer Jadłospisu", "Lista Zakupów"])
+    diary, base, planner, shopping = st.tabs(
+        ["Dziennik", "Baza Przepisów", "Planer Jadłospisu", "Lista Zakupów"]
+    )
+    with diary:
+        diary_tab(recipes)
     with base:
         recipes_tab(recipes)
     with planner:
         planner_tab(recipes)
     with shopping:
-        shopping_tab()
+        shopping_tab(recipes)
 
 
 if __name__ == "__main__":

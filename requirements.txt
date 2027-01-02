@@ -4,3 +4,5 @@ pandas
 streamlit-lottie
 requests
 reportlab>=5.1
+altair
+tzdata

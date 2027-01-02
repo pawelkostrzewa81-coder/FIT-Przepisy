@@ -6,10 +6,12 @@ import json
 import tempfile
 import threading
 import unittest
+from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 import pymupdf
 import requests
@@ -29,10 +31,11 @@ from planner import (
     search_recipes,
 )
 from shopping import OTHER, product_category, purchase_quantity, to_csv, to_txt
-from storage import PlanExistsError, SupabaseStorage
+from storage import PlanExistsError, SupabaseDiary, SupabaseStorage
 from styles import dish_html, nutrition_html
 
 RECIPES = load_recipes()
+SATURDAY = datetime(2027, 1, 2, 12, 30, tzinfo=ZoneInfo("Europe/Warsaw"))
 
 
 class SearchTest(unittest.TestCase):
@@ -90,6 +93,8 @@ class TemporaryPlansTest(unittest.TestCase):
         self.path = Path(directory.name) / "saved_plans.json"
         for patcher in (
             mock.patch("planner.SAVED_PLANS_PATH", self.path),
+            mock.patch("storage.DIARY_PATH", self.path.with_name("diary.json")),
+            mock.patch("diary.now", return_value=SATURDAY),
             # Testy nie mogą pisać do prawdziwej bazy, nawet gdy są Secrets.
             mock.patch("storage.read_supabase_settings", return_value=None),
         ):
@@ -133,6 +138,7 @@ class FakeSupabase(BaseHTTPRequestHandler):
     """Minimalna imitacja REST API Supabase dla tabeli saved_plans."""
 
     rows: dict = {}
+    diary: dict = {}
 
     def reply(self, code, body=None):
         self.send_response(code)
@@ -144,6 +150,11 @@ class FakeSupabase(BaseHTTPRequestHandler):
         if self.headers["apikey"] != "sb_secret_test":
             return self.reply(401)
         query = parse_qs(urlparse(self.path).query)
+        if "diary_days" in self.path:
+            first, last = (value.split(".", 1)[1] for value in query["day"])
+            return self.reply(200, [
+                {"day": d, "data": v} for d, v in self.diary.items() if first <= d <= last
+            ])
         if "name" in query:
             name = query["name"][0].removeprefix("eq.")
             return self.reply(200, [{"days": self.rows[name]}] if name in self.rows else [])
@@ -151,6 +162,9 @@ class FakeSupabase(BaseHTTPRequestHandler):
 
     def do_POST(self):
         row = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "diary_days" in self.path:
+            self.diary.update({r["day"]: r["data"] for r in row})
+            return self.reply(201)
         if row["name"] in self.rows and "merge-duplicates" not in self.headers["Prefer"]:
             return self.reply(409, {"code": "23505"})
         self.rows[row["name"]] = row["days"]
@@ -162,7 +176,7 @@ class FakeSupabase(BaseHTTPRequestHandler):
 
 class SupabaseStorageTest(unittest.TestCase):
     def setUp(self):
-        FakeSupabase.rows = {}
+        FakeSupabase.rows, FakeSupabase.diary = {}, {}
         server = HTTPServer(("127.0.0.1", 0), FakeSupabase)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -182,6 +196,16 @@ class SupabaseStorageTest(unittest.TestCase):
             save_plan("Żółty & tydzień, 1", other, overwrite=True)
             self.assertEqual(load_plan("Żółty & tydzień, 1", RECIPES), other)
             self.assertEqual(list_saved_plans(), ["Żółty & tydzień, 1"])
+
+    def test_diary_round_trip(self):
+        storage = SupabaseDiary(self.url, "sb_secret_test")
+        days = {"2027-01-02": {"a": 1}, "2027-01-03": {"a": 2}, "2027-01-04": {"a": 3}}
+        storage.put(days)
+        storage.put({"2027-01-03": {"a": 9}})
+        self.assertEqual(
+            storage.get(date(2027, 1, 2), date(2027, 1, 3)),
+            {"2027-01-02": {"a": 1}, "2027-01-03": {"a": 9}},
+        )
 
     def test_readable_errors(self):
         with self.assertRaisesRegex(ValueError, "klucz"):
@@ -214,11 +238,11 @@ class AppSmokeTest(TemporaryPlansTest):
         self.assertEqual(len(self.app.checkbox), 0)
         self.button("Generuj plan").click().run()
         self.assertFalse(self.app.exception)
-        self.assertEqual(sum(s.value.startswith("Dzień") for s in self.app.subheader), 7)
+        self.assertEqual(sum(s.value.startswith("Dzień") for s in self.app.subheader), 2)
         self.assertGreater(len(self.app.checkbox), 20)
 
     def test_save_and_load_plan(self):
-        self.app.slider(key="target_kcal").set_value(1800)
+        self.app.slider(key="target_kcal_0").set_value(1800)
         self.button("Generuj plan").click().run()
         name = next(t for t in self.app.text_input if t.label == "Nazwa planu")
         name.set_value("Mój tydzień")
@@ -229,8 +253,37 @@ class AppSmokeTest(TemporaryPlansTest):
         fresh = AppTest.from_file("app.py", default_timeout=30).run()
         next(b for b in fresh.button if b.label == "Wczytaj").click().run()
         self.assertFalse(fresh.exception)
-        self.assertEqual(fresh.slider(key="target_kcal").value, 1800)
+        self.assertEqual(fresh.slider(key="target_kcal_1").value, 1800)
         self.assertEqual(fresh.session_state["plan"], self.app.session_state["plan"])
+
+    def test_calendar_flow(self):
+        diary_file = self.path.with_name("diary.json")
+
+        def saved():
+            return json.loads(diary_file.read_text(encoding="utf-8"))
+
+        self.button("Generuj plan").click().run()
+        self.button("Dodaj do kalendarza").click().run()
+        self.assertFalse(self.app.exception)
+        self.assertEqual(list(saved()), ["2027-01-02", "2027-01-03"])
+
+        self.app.button(key="eat_2027-01-02_Obiad").click().run()
+        self.assertFalse(self.app.exception)
+        lunch = saved()["2027-01-02"]["meals"][1]
+        self.assertEqual(lunch["eaten_at"][:16], "2027-01-02T12:30")
+        keys = [b.key for b in self.app.button]
+        self.assertNotIn("swap_diary_2027-01-02_Obiad", keys)
+        self.assertIn("swap_diary_2027-01-02_Kolacja", keys)
+
+        # Nowy plan nie nadpisuje dnia, w którym już coś zjedzono.
+        before = saved()
+        self.button("Generuj plan").click().run()
+        self.button("Zastąp plan w kalendarzu").click().run()
+        self.assertEqual(saved()["2027-01-02"], before["2027-01-02"])
+        self.assertNotEqual(saved()["2027-01-03"], before["2027-01-03"])
+
+        self.app.button(key="undo_2027-01-02_Obiad").click().run()
+        self.assertIsNone(saved()["2027-01-02"]["meals"][1]["eaten_at"])
 
     def test_search_resets_page(self):
         self.app.number_input(key="page").set_value(20).run()

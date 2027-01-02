@@ -285,6 +285,28 @@ class AppSmokeTest(TemporaryPlansTest):
         self.app.button(key="undo_2027-01-02_Obiad").click().run()
         self.assertIsNone(saved()["2027-01-02"]["meals"][1]["eaten_at"])
 
+    def test_fluids_without_and_with_plan(self):
+        diary_file = self.path.with_name("diary.json")
+
+        def today():
+            return json.loads(diary_file.read_text(encoding="utf-8"))["2027-01-02"]
+
+        self.app.button(key="drink_Woda_2027-01-02").click().run()
+        self.app.button(key="drink_Kawa_2027-01-02").click().run()
+        self.app.button(key="drink_other_2027-01-02").click().run()
+        self.assertFalse(self.app.exception)
+        self.assertEqual([drink["ml"] for drink in today()["drinks"]], [250, 200, 300])
+        self.app.button(key="drink_undo_2027-01-02").click().run()
+        self.app.slider(key="fluid_target_2027-01-02").set_value(3000).run()
+        self.assertTrue(any("450 ml</b><span>z 3000 ml" in m.value for m in self.app.markdown))
+
+        self.button("Generuj plan").click().run()
+        self.button("Dodaj do kalendarza").click().run()
+        self.assertFalse(self.app.exception)
+        self.assertEqual(len(today()["meals"]), 3)
+        self.assertEqual([drink["ml"] for drink in today()["drinks"]], [250, 200])
+        self.assertTrue(any("jest w kalendarzu" in s.value for s in self.app.success))
+
     def test_search_resets_page(self):
         self.app.number_input(key="page").set_value(20).run()
         self.app.text_input[0].set_value("racuchy").run()

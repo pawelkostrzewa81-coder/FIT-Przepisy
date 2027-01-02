@@ -104,6 +104,11 @@ button[aria-label="Fullscreen"],
 .fit-bar-label { display: flex; justify-content: space-between; font-size: 0.95rem; }
 .fit-track { height: 9px; margin-top: 0.25rem; border-radius: 999px; background: #e9eee7; }
 .fit-track div { height: 100%; border-radius: 999px; }
+.fit-fluid { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.6rem; }
+.fit-fluid b { font-size: 1.6rem; color: #1f2a22; }
+.fit-fluid span { color: #56645a; }
+.fit-fluid-track { height: 16px; margin: 0.5rem 0 1rem; border-radius: 999px; background: #e0eef7; }
+.fit-fluid-track div { height: 100%; border-radius: 999px; background: #0284c7; }
 [class*="st-key-card_eaten_"] { background: #f1f9f3; border-color: #b9dcc4; }
 
 /* Przyciski */
@@ -175,6 +180,16 @@ def day_progress_html(
         f'<div class="fit-day"><div class="fit-ring" style="--share:{share * 100:.0f}%"><div>'
         f'<b>{format_number(eaten["kcal"], 0)}</b><span>z {format_number(target_kcal, 0)} kcal</span>'
         f'<span>{note}</span></div></div><div class="fit-bars">{"".join(bars)}</div></div>'
+    )
+
+
+def fluid_progress_html(total_ml: int, target_ml: int) -> str:
+    left = target_ml - total_ml
+    note = f"zostało {left} ml" if left > 0 else "cel osiągnięty ✅"
+    return (
+        f'<div class="fit-fluid"><b>{total_ml} ml</b><span>z {target_ml} ml, {note}</span></div>'
+        f'<div class="fit-fluid-track"><div style="width:{min(total_ml / target_ml, 1):.0%}">'
+        "</div></div>"
     )
 
 

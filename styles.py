@@ -73,6 +73,39 @@ button[aria-label="Fullscreen"],
 .fit-fat { background: #fdf3bf; color: #7a4b06; }
 .fit-carbs { background: #dcfce7; color: #166534; }
 
+/* Dziennik */
+.fit-day {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 1.5rem 2.5rem;
+    margin-bottom: 1rem;
+}
+.fit-ring {
+    display: grid;
+    place-items: center;
+    width: 168px;
+    height: 168px;
+    border-radius: 50%;
+    background: conic-gradient(#15803d var(--share), #e3e9e0 0);
+}
+.fit-ring > div {
+    display: grid;
+    place-content: center;
+    width: 136px;
+    height: 136px;
+    border-radius: 50%;
+    background: #ffffff;
+    text-align: center;
+}
+.fit-ring b { font-size: 1.9rem; line-height: 1.1; color: #1f2a22; }
+.fit-ring span { font-size: 0.85rem; color: #56645a; }
+.fit-bars { flex: 1 1 260px; display: grid; gap: 0.8rem; }
+.fit-bar-label { display: flex; justify-content: space-between; font-size: 0.95rem; }
+.fit-track { height: 9px; margin-top: 0.25rem; border-radius: 999px; background: #e9eee7; }
+.fit-track div { height: 100%; border-radius: 999px; }
+[class*="st-key-card_eaten_"] { background: #f1f9f3; border-color: #b9dcc4; }
+
 /* Przyciski */
 [data-testid="stButton"] button, [data-testid="stDownloadButton"] button {
     border-radius: 999px;
@@ -119,6 +152,30 @@ def nutrition_html(nutrition: dict[str, float | None], large: bool = False) -> s
         badges.append(f'<span class="fit-badge {css_class}">{label} <b>{text}</b></span>')
     size = " large" if large else ""
     return f'<div class="fit-badges{size}">{"".join(badges)}</div>'
+
+
+def day_progress_html(
+    eaten: dict[str, float], planned: dict[str, float], target_kcal: float
+) -> str:
+    """Pierścień kalorii oraz paski makroskładników względem planu dnia."""
+    share = min(eaten["kcal"] / target_kcal, 1) if target_kcal else 0
+    left = target_kcal - eaten["kcal"]
+    note = f"zostało {format_number(left, 0)}" if left >= 0 else f"ponad cel {format_number(-left, 0)}"
+    colors = {"protein_g": "#2563eb", "fat_g": "#ca8a04", "carbs_g": "#16a34a"}
+    bars = []
+    for label, key, unit, _ in NUTRITION_BADGES[1:]:
+        width = min(eaten[key] / planned[key], 1) * 100 if planned[key] else 0
+        bars.append(
+            f'<div><div class="fit-bar-label"><span>{label}</span><span>'
+            f"<b>{format_number(eaten[key], 0)}</b> z {format_number(planned[key], 0)} {unit}"
+            f'</span></div><div class="fit-track">'
+            f'<div style="width:{width:.0f}%;background:{colors[key]}"></div></div></div>'
+        )
+    return (
+        f'<div class="fit-day"><div class="fit-ring" style="--share:{share * 100:.0f}%"><div>'
+        f'<b>{format_number(eaten["kcal"], 0)}</b><span>z {format_number(target_kcal, 0)} kcal</span>'
+        f'<span>{note}</span></div></div><div class="fit-bars">{"".join(bars)}</div></div>'
+    )
 
 
 def dish_html(name: str, meta: list[str], slot: str | None = None) -> str:
